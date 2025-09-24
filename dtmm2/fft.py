@@ -28,7 +28,6 @@ if SCIPY_INSTALLED:
 if PYFFTW_INSTALLED:
     import pyfftw
 
-
 POOL = {}
 
 from threading import Thread
@@ -175,29 +174,26 @@ def _mkl_fft2(a,out = None):
 def _mkl_ifft2(a,out = None):
     return __mkl_fft(mkl_fft.ifft2,a,out)
 
-def __sp_fft(fft,a,out, overwrite_x = False):
-    out = _set_out(a,out)
-    shape, a = _reshape(a)
-    shape, out = _reshape(out)
-    if DTMMConfig.thread_pool == True and DTMMConfig.fft_threads > 1:
-        try:
-            pool = POOL[DTMMConfig.fft_threads]
-        except KeyError:
-            pool = Pool(DTMMConfig.fft_threads)
-            POOL[DTMMConfig.fft_threads] = pool
-        #pool = ThreadPool(DTMMConfig.fft_threads)
-        workers = [pool.apply_async(_sequential_fft, args = (fft,d,out[i]), kwds = {"overwrite_x" : overwrite_x, "workers" : 1}) for i,d in enumerate(a)] 
-        results = [w.get() for w in workers]
-        #pool.close()
-    else:
-        _sequential_fft(fft,a,out,overwrite_x, workers = DTMMConfig.fft_threads)
-    return out.reshape(shape)   
        
-def _sp_fft2(a, out = None):
-    return __sp_fft(spfft.fft2, a, out)
+def _sp_fft2(a, out = None, overwrite_x = False):
+    if out is a :
+        overwrite_x = True
+    _out = spfft.fft2(a,overwrite_x = overwrite_x, workers = DTMMConfig.fft_threads)
+    if out is not None:
+        out[...] = _out
+        return out
+    else:
+        return _out
     
-def _sp_ifft2(a, out = None):
-    return __sp_fft(spfft.ifft2, a, out)   
+def _sp_ifft2(a, out = None, overwrite_x = False):
+    if out is a :
+        overwrite_x = True
+    _out = spfft.ifft2(a,overwrite_x = overwrite_x, workers = DTMMConfig.fft_threads)
+    if out is not None:
+        out[...] = _out
+        return out
+    else:
+        return _out 
 
 FFTW_CACHE = {}
 
@@ -215,10 +211,13 @@ def clear_planner():
     if PYFFTW_INSTALLED:
         pyfftw.forget_wisdom()
         
-def _fftw_fft2(a, out = None):
+def _fftw_fft2(a, out = None, overwrite_x = False):
     planner = FFTW_PLANNERS.get(DTMMConfig.fft_planner, "FFTW_MEASURE")
-    if out is None:
-        out = np.empty_like(a)
+    if out is None: 
+        if overwrite_x == False:
+            out = np.empty_like(a)
+        else:
+            out = a
 
     if out is not a:
         key = ("fft2o",a.dtype,DTMMConfig.fft_threads) + a.strides + out.strides + a.shape
@@ -238,10 +237,13 @@ def _fftw_fft2(a, out = None):
     fft(a,out)    
     return out
 
-def _fftw_ifft2(a, out = None):
+def _fftw_ifft2(a, out = None, overwrite_x = False):
     planner = FFTW_PLANNERS.get(DTMMConfig.fft_planner, "FFTW_MEASURE")
-    if out is None:
-        out = np.empty_like(a)
+    if out is None: 
+        if overwrite_x == False:
+            out = np.empty_like(a)
+        else:
+            out = a
     if out is not a:
         key = ("ifft2o",a.dtype,DTMMConfig.fft_threads) + a.strides + out.strides + a.shape
     else:
@@ -274,7 +276,7 @@ def _np_fft2(a, out = None):
 def _np_ifft2(a, out = None):
     return __np_fft(npfft.ifft2, a, out)       
 
-def fft2(a, out = None):
+def fft2(a, out = None, overwrite_x = False):
     """Computes fft2 of the input complex array.
     
     Parameters
@@ -294,16 +296,16 @@ def fft2(a, out = None):
     if libname == "mkl_fft":
         return _mkl_fft2(a, out)
     elif libname == "scipy":
-        return _sp_fft2(a, out)
+        return _sp_fft2(a, out, overwrite_x =  overwrite_x)
     elif libname == "numpy":
         return _np_fft2(a, out) 
     elif libname == "pyfftw":
-        return _fftw_fft2(a, out)   
+        return _fftw_fft2(a, out, overwrite_x =  overwrite_x)   
     else:#default implementation is numpy
         return _np_fft2(a, out) 
 
     
-def ifft2(a, out = None): 
+def ifft2(a, out = None, overwrite_x = False): 
     """Computes ifft2 of the input complex array.
     
     Parameters
@@ -322,15 +324,12 @@ def ifft2(a, out = None):
     libname = DTMMConfig["fftlib"]
     if libname == "mkl_fft":
         return _mkl_ifft2(a, out)
-    
     elif libname == "scipy":
         return _sp_ifft2(a, out)
-    elif libname == "pyfftw":
-        return _fftw_ifft2(a, out) 
     elif libname == "numpy":
         return _np_ifft2(a, out)  
     elif libname == "pyfftw":
-        return _fftw_ifft2(a, out) 
+        return _fftw_ifft2(a, out, overwrite_x =  overwrite_x) 
     else: #default implementation is numpy
         return _np_ifft2(a, out)   
 

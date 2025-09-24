@@ -3,14 +3,47 @@ Numba optimized linear algebra functions for 4x4, 3x3 and 2x2 complex or real ma
 """
 
 from dtmm2._linalg import DOTMV_DECL, DOTMM_DECL, DOTMD_DECL, DOTVV_DECL ,DOTMDM_DECL, INV_DECL, EIG_DECL, \
-    CROSS_DECL, CDTYPE, FDTYPE,\
+    CROSS_DECL, CDTYPE, FDTYPE, MSS_DECL,vectorize,\
     NUMBA_PARALLEL, NFDTYPE, NCDTYPE, NUMBA_CACHE, NUMBA_FASTMATH, boolean, guvectorize, NUMBA_TARGET
     
-from dtmm2._linalg import _cross, _eigvec0, _eigvec1, _sort_eigvec, _inv2x2,_inv4x4, _dotmm4,\
-    _dotmd4, _dotmm3, _dotmm2, _dotmd2, _dotr2m, _dotmv4, _dotmv3, _dotmv24, _dotmv2,\
-        _dotmf2, _dotmf4, _dotmdmf2, _dotmdmf4, _vnorm2, _dotvv4, _dotvv3, _dotvv2
+from dtmm2._linalg import _cross, _eigvec0, _eigvec1, _sort_eigvec, _inv2x2,_inv4x4, _dotmm4,_dotmm64,_dotmm,_dotmd,\
+    _dotmd4, _dotmm3, _dotmm2, _dotmd2, _dotr2m, _dotmv4, _dotmv3, _dotmv24, _dotmv2,_dotmv,\
+        _dotmf2, _dotmf4, _dotmdmf2, _dotmdmf4, _vnorm2, _dotvv4, _dotvv3, _dotvv2,_dotmv64,\
+        _multiply,_mask_array,_unmask_array
+
 
 import numpy as np
+
+from typing import Callable, TypeVar, ParamSpec
+
+P = ParamSpec("P")
+T = TypeVar("T")
+
+def copy_doctstring(wrapper: Callable[P, T]):
+    """An implementation of functools.wraps."""
+
+    def decorator(func: Callable) -> Callable[P, T]:
+        if func.__doc__ :
+            func.__doc__ =  func.__doc__ +"\n"+ wrapper.__doc__
+        else:
+            func.__doc__ =  wrapper.__doc__
+        return func
+
+    return decorator
+
+def mask_array(a,mask, out = None):
+    if out is None:
+        out = np.empty(a.shape[0:-2] + (mask.sum(),), CDTYPE) 
+    if out is None:
+        return _mask_array(a,mask,out)  
+    else:
+        return _mask_array(a,mask,out,out)               
+   
+def unmask_array(a,mask, out = None):
+    if out is None:
+        return _unmask_array(a,mask) 
+    else:
+        return _unmask_array(a,mask,out) 
 
 @guvectorize(CROSS_DECL,"(n),(n)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def cross(a,b,out):
@@ -238,165 +271,122 @@ def inv_numba(mat, out):
     """numba gufunc version of np.linalg.inv"""
     inv = np.linalg.inv(mat)
     out[...] = inv
-        
-def inv(mat, out = None, method = "auto"):
-    """inv(mat), gufunc
     
-    Calculates inverse of a complex matrix. It uses an analytical algorithm for 
-    2x2 and 4x4 shapes. It also works for general shape, but it takes a numerical
-    approach calling np.linalg.inv function.
-    
-    Parameters
-    ----------
-    mat : ndarray
-       Input array
-    
-    Examples
-    --------
-    
-    >>> a = np.random.randn(4,4) + 0j
-    >>> ai = inv(a)
-    
-    >>> from numpy.linalg import inv
-    >>> ai2 = inv(a)
-    
-    >>> np.allclose(ai2,ai)
-    True
+@copy_doctstring(np.linalg.inv)
+def inv(mat, **kwargs):
+    """A direct replacement for numpy's np.linalg.inv
     """
     mat = np.asarray(mat)
-    if method == 'auto' :
-        if mat.shape[-2:] == (2,2):
-            return inv2x2(mat, out)
-        elif mat.shape[-2:] == (4,4):
-            return inv4x4(mat, out)
-        else:
-            return inv_numba(mat,out)
-    elif method == "numba":
-         return inv_numba(mat,out)
-    elif method == 'numpy':
-        if out is not None:
-            raise ValueError("Cannot use out array to store inverse matrix")
-        return np.linalg.inv(mat)
+
+    if mat.shape[-2:] == (2,2):
+        return inv2x2(mat, **kwargs)
+    elif mat.shape[-2:] == (4,4):
+        return inv4x4(mat, **kwargs)
     else:
-        raise ValueError(f"Unknown method `{method}`")
-        
+        return inv_numba(mat,**kwargs)
 
 #--------- dotmm functions
+
+           
+@guvectorize(DOTMM_DECL, "(m,n),(n,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def dotmm64(a,b,out):
+    assert a.shape[1] == 4 and a.shape[0] == 6
+    _dotmm64(a,b,out)
            
 @guvectorize(DOTMM_DECL, "(n,n),(n,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmm4(a,b,out):
-    assert a.shape[0] == 4
+    assert a.shape[1] == 4
     _dotmm4(a,b,out)
     
 @guvectorize(DOTMM_DECL, "(n,n),(n,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmm3(a,b,out):
-    assert a.shape[0] == 3
+    assert a.shape[1] == 3
     _dotmm3(a,b,out)
  
 @guvectorize(DOTMM_DECL, "(n,n),(n,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmm2(a,b,out):
-    assert a.shape[0] == 2
-    _dotmm2(a,b,out)   
-    
+    assert a.shape[1] == 2
+    _dotmm2(a,b,out)  
+
+import numba as nb
+
 @guvectorize(DOTMM_DECL, "(n,m),(m,k)->(n,k)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-def dotmm_numba(a,b,out):
-    tmp = np.zeros_like(out)
-    for i in range(a.shape[0]):
-        for j in range(b.shape[1]):
-            #tmp = NCDTYPE(0)
-            for k in range(a.shape[1]):
-                tmp[i,j] += a[i,k] *b[k,j]
-                
-    out[...] = tmp
-    
-def dotmm(a,b, out = None, method = "auto"):
-    """Dot product of two matrices"""
-    a = np.asarray(a)
-    if method == 'auto':
-        if a.shape[-2:] == (2,2):
-            return dotmm2(a,b,out)
-        elif a.shape[-2:] == (3,3):
-            return dotmm3(a,b,out)
-        elif a.shape[-2:] == (4,4):
-            return dotmm4(a,b,out)
-        else:
-            return dotmm_numba(a,b,out)
-    elif method == 'numpy':
-        return np.matmul(a,b,out)
-    elif method == "numba":
-        return dotmm_numba(a,b,out)
+def dotmm(a,b,out):
+    """Returns matrix multiplication of two matrices. See also matmul"""
+    if b.shape == (2,2) and a.shape == (2,2):
+        _dotmm2(a,b,out)
+    elif b.shape == (3,3) and a.shape == (3,3):
+        _dotmm3(a,b,out)
+    elif b.shape == (4,4) and a.shape == (4,4):
+        _dotmm4(a,b,out)
+    elif b.shape == (4,4) and a.shape == (6,4):
+        _dotmm64(a,b,out)   
     else:
-        raise ValueError(f"Unknown method `{method}`")
-  
+        _dotmm(a,b,out) 
 
 #--------- dotmd functions      
   
-@guvectorize(DOTMD_DECL, "(n,n),(n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+@guvectorize(DOTMD_DECL, "(m,n),(n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmd4(a, b, out):
-    assert a.shape[0] == 4
+    assert b.shape[0] == 4
     _dotmd4(a,b,out)
 
-@guvectorize(DOTMD_DECL, "(n,n),(n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+@guvectorize(DOTMD_DECL, "(m,n),(n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmd2(a, b, out):
-    assert a.shape[0] == 2
+    assert b.shape[0] == 2
     _dotmd2(a,b,out)
     
 @guvectorize(DOTMD_DECL, "(n,m),(m)->(n,m)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-def dotmd_numba(a,b,out):
-    tmp = np.zeros_like(out)
-    for i in range(a.shape[0]):
-        for j in range(a.shape[1]):
-            tmp[i,j] += a[i,j] *b[j]
-                
-    out[...] = tmp
-    
-def dotmd(a,d, out = None):
-    a = np.asarray(a)
-    if a.shape[-2:] == (2,2) :
-        return dotmd2(a, d, out)
-    elif a.shape[-2:] == (4,4):
-        return dotmd4(a, d, out)
+def dotmd(a,b,out):
+    if a.shape[-1] == 4:
+        _dotmd4(a,b,out)
+    elif a.shape[-1] == 2:
+        _dotmd2(a,b,out)
     else:
-        return dotmd_numba(a, d, out)
-    
+        _dotmd(a,b,out)
+
+@vectorize(MSS_DECL,  target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)            
+def multiply(a,b):
+    return _multiply(a,b)
+        
 
 #--------- dotmdm functions    
           
 @guvectorize(DOTMDM_DECL, "(n,n),(n),(n,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmdm4(a,d,b,out):
+    assert a.shape[0] == 4
     _dotmd4(a,d,out)
     _dotmm4(out,b,out)
     
 @guvectorize(DOTMDM_DECL, "(n,n),(n),(n,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmdm2(a,d,b,out):
+    assert a.shape[0] == 2
     _dotmd2(a,d,out)
     _dotmm2(out,b,out)
     
-def dotmdm(a, d, b, out = None):
+@guvectorize(DOTMDM_DECL, "(m,n),(n),(n,o)->(m,o)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def dotmdm(a,d,b,out):
     """dotmdm(a, d, b)
+        
+    Computes a dot product of a 4x4 (or 2x2) matrix with a diagonal matrix (4- or 2-vector) 
+    and another 4x4 (or 2x2) matrix.
     
-Computes a dot product of a 4x4 (or 2x2) matrix with a diagonal matrix (4- or 2-vector) 
-and another 4x4 (or 2x2) matrix.
-
-Take care when performing inplace transform.
-
-The function performs dotmd(a,d,out) and then dotmm(out,b,out)
-Therefore, care must be made when setting the output array so that you do not 
-overwrite data during the conversion.
-
-dotmdm(a,d,b, out = b) will not give correct result. 
-dotmdm(a,d,b, out = a) is safe on the other hand.
-"""
-    a = np.asarray(a)
-    d = np.asarray(d)
-    b = np.asarray(b)
-    if a.shape[-2:] == (4,4) and b.shape == (4,4):
-        return dotmdm4(a,d,b,out)
-    elif a.shape[-2:] == (2,2) and b.shape == (2,2):
-        return dotmdm2(a,d,b,out)
+    """
+    if a.shape[1] == 4:
+        _dotmd4(a,d,out)
+    elif a.shape[1] == 2:
+        _dotmd2(a,d,out)
     else:
-        out = dotmd(a,d,out)
-        return dotmm(out,b,out)    
+        _dotmd(a,d,out)
+    if a.shape == (6,4):
+        _dotmm64(out,b,out)
+    elif a.shape == (4,4):
+        _dotmm4(out,b,out)
+    elif a.shape == (2,2):
+        _dotmm2(out,b,out)
+    else:
+        _dotmm(out,b,out)
+    
 
 @guvectorize([(NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],"(k),(n,n)->(n,n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH) 
 def dotr2m(r,a,out):
@@ -421,6 +411,12 @@ def dotmv24(a, b, out):
     assert a.shape[0] == 2
     assert a.shape[1] == 4
     _dotmv24(a,b,out)
+    
+@guvectorize(DOTMV_DECL,"(m,n),(n)->(m)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def dotmv64(a, b, out):
+    assert a.shape[0] == 6
+    assert a.shape[1] == 4
+    _dotmv64(a,b,out)
 
 @guvectorize(DOTMV_DECL,"(n,n),(n)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def dotmv2(a, b, out):
@@ -428,32 +424,21 @@ def dotmv2(a, b, out):
     _dotmv2(a,b,out)
     
 @guvectorize(DOTMV_DECL,"(n,m),(m)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def dotmv_numba(a,b,out):
-    tmp = np.zeros_like(out)
-    for i in range(a.shape[0]):
-        for k in range(a.shape[1]):
-            tmp[i] += a[i,k] *b[k]
-                
-    out[...] = tmp
-    
-def dotmv(a, b, out = None):
-    """dotmv(a, b)
-    
-Computes a dot product of a matrix of shape (n,m) and vector of shape (m,).  
-"""
-    a = np.asarray(a)
-    b = np.asarray(b)
-    if a.shape[-2:] == (2,2):
-        return dotmv2(a, b, out)
-    elif a.shape[-2:] == (3,3):
-        return dotmv3(a, b, out)
-    elif a.shape[-2:] == (4,4):
-        return dotmv4(a, b, out)
-    elif a.shape[-2:] == (2,4):
-        return dotmv24(a, b, out)
+def dotmv(a,b,out):
+    if a.shape == (6,4):
+        _dotmv64(a,b,out)
+    elif a.shape == (4,4):
+        _dotmv4(a,b,out)
+    elif a.shape == (3,3):
+        _dotmv3(a,b,out)        
+    elif a.shape == (2,4):
+        _dotmv24(a,b,out)
+    elif a.shape == (2,2):
+        _dotmv2(a,b,out)   
     else:
-        #general matrix/vector product
-        return dotmv_numba(a, b, out)
+        _dotmv(a,b,out)
+        
+    
 
 #--------- dotvv functions    
 
@@ -545,14 +530,18 @@ This is equivalent to
     except:
         m = dotmdm(a,d,b)
         return dotmf(m,f, out)
-
-def matmul(a,b,out = None):
+    
+@copy_doctstring(np.matmul) 
+def matmul(a,b,*args,**kwargs):
     """A direct replacement for np.matmul function"""
     a,b = np.asarray(a), np.asarray(b)
-    if a.ndim == 1 and b.ndim == 1:
-        return dotvv(a,b,out)
-    else:
-        return dotmm(a,b,out)
+    if a.ndim == 2 and b.ndim == 1:
+        return dotmv(a,b,*args,**kwargs)
+    elif a.ndim > 1 and b.ndim > 1:
+        return dotmm(a,b,*args,**kwargs)
+    else:    
+        # no optimal version fo other combinations, so return numpy's implementation
+        return np.matmul(a,b,*args,**kwargs)
 
 def bdotmm(m1,m2):
     

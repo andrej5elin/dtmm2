@@ -1706,14 +1706,22 @@ def effective_data(optical_data, symmetry = 0):
         raise Exception("symmetry and optical data length mismatch.")
 
     return [effective_block(optical_block, sym) for optical_block, sym in zip(optical_data,symmetry)]
-    
+
+def scalar2diagonal(scalar, out = None):
+    scalar = np.asarray(scalar)
+    if out is None:
+        out = np.empty(shape = scalar.shape + (3,), dtype = scalar.dtype)
+    out[...] = scalar[...,None]
+    return out
+
 def tensor2matrix(tensor, out = None):
     """Converts  matrix to tensor
     
     Parameters
     ----------
-    tensor : (...,6) array
-       Input 3x3 array
+    tensor : (...,6) or (...,3) array
+       Input array describing a three-component (diagonal tensor) or a six-component
+       tensor with off-diagonal elements at positions 4,5,and 6.
     out : (...,3,3) array, optional
        Output array.
        
@@ -1723,22 +1731,28 @@ def tensor2matrix(tensor, out = None):
         Matrix of shape (...,3,3).
     """
     tensor = np.asarray(tensor)
-    if tensor.shape[-1:] != (6,):
+    if tensor.shape[-1] not in (6,3):
         raise ValueError("Not a valid tensor.")
     if out is None:
         out = np.empty(shape = tensor.shape[:-1] + (3,3), dtype = tensor.dtype)
+    if tensor.shape[-1] == 3:
+        out[...] = 0  
+    
     for i in range(3):
         out[...,i,i] = tensor[i]
-    out[...,0,1] = tensor[...,3]
-    out[...,0,2] = tensor[...,4]
-    out[...,1,2] = tensor[...,5]
-    out[...,1,0] = tensor[...,3]
-    out[...,2,0] = tensor[...,4]
-    out[...,2,1] = tensor[...,5]   
+    
+    if tensor.shape[-1] == 6:
+        #fill in off diagonal terms
+        out[...,0,1] = tensor[...,3]
+        out[...,0,2] = tensor[...,4]
+        out[...,1,2] = tensor[...,5]
+        out[...,1,0] = tensor[...,3]
+        out[...,2,0] = tensor[...,4]
+        out[...,2,1] = tensor[...,5]   
     return out
     
 def matrix2tensor(matrix, out = None):
-    """Converts  matrix to tensor
+    """Converts matrix to tensor
     
     Parameters
     ----------

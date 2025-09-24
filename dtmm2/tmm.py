@@ -2,48 +2,88 @@
 Transfer Matrix Method
 ======================
 
-4x4 transfer matrix and 2x2 scattering matrix method functions for 1D calculation. 
-
 The implementation is based on standard formulation of 4x4 transfer matrix method.
+Name style and code follows directly from [1] and in parts from [2] and [3].
 
+[1] Petelin, A. & Muševič, I. , Focused beam propagation in cholesteric liquid crystals. 
+    *Opt. Express* **33**, 32955–32975.
+[2] D. W. Berreman, Optics in stratified and anisotropic media: 4×4-matrix formulation, 
+    *J. Opt. Soc. Am.* **62**, 502 (1972).
+[3] Schubert M. , Polarization-dependent optical parameters of arbitrarily anisotropic
+    homogeneous layered systems, Phys. Rev. B **53**, 8 
 
+Conventions
+-----------
 
+Field vectors
++++++++++++++
 
-4x4 method
-----------
+The 4x4 technique implemented here allows one to work with a 4-component state 
+vector thatt we call the m vector, and the correpsonding transfer matrix is named
+the M matrix. You can also work with the full vector that we call the f vector
 
-Layers are stacked in the z direction, field vectors describing the field are 
-m = (Ex,Hy,Ey,Hx), Core functionality is defined by field matrix calculation
-functions:
+Field vectors describing the field are:
+    
+    m = (Ex,Hy,Ey,Hx)^T, 
+       
+    f = (Hz,Ex,Hy,Ey,Hx,Ez)^T
+    
+You can chose which state vectors to use using the 'flavor' parameter inside
+the function calls, or setting a global variable
+
+>>> set_tmm_flavor("f") # to work with f field vectors
+>>> set_tmm_flavor("m") # to work with m field vector
+
+The ordering in the state vectors inside the field matrix is fully assured only
+for non-magnetic isotropic and uniaxial systems:
+
+Isotropic: F = [p+,p-,s+,s-] p : parallel, s : perpendicular polarization
+Uniaxial:  F = [e+,e-,o+,o-] e : extraordinary, o : ordinary polarization
+
+For any other case, only basic ordering is performed F = [+,-,+,-].
+
+For non-magnetic systems, all field vectors are always normalized so that
+size of the electric field vector (Ex,Ey,Ez) is one. For general case, the behavior
+depends on the flavor setting. In case:
+
+>>> set_tmm_flavor("f") 
+
+Then the computed field matrices are always normalized, wheras with 
+
+>>> set_tmm_flavor("m") 
+
+this is not always true.
+
+Amplitude and scattering vector
++++++++++++++++++++++++++++++++ 
+
     
 Field vector creation/conversion functions
 ++++++++++++++++++++++++++++++++++++++++++
 
-* :func:`.avec` for amplitude vector (eigenmode amplitudes).
-* :func:`.fvec` for field vector creation,
+* :func:`.asvec` for field vector or scattering vector slicing
+* :func:`.asmat` for field matrix  or scattering vector slicing
 * :func:`.avec2fvec` for amplitude to field conversion.
 * :func:`.fvec2avec` for field to amplitude conversion.
 
-Field matrix functions
-++++++++++++++++++++++
+Field eigensystems
+++++++++++++++++++
 
-* :func:`.fmat` for general field matrix.
-* :func:`.f_iso` for isotropic input and output field matrix.
-* :func:`.ffi_iso` besides field matrix, computes also the inverse of the field matrix. 
-* :func:`.alphaf` for general field vectors and field coefficents calculation (eigensystem calculation). 
-* :func:`.alphaffi` computes also the inverse of the field matrix.
-* :func:`.phase_mat` for phase matrix calculation.
+* :func:`.auxiliary_matrix` computes the auxiliary matrix 
+* :func:`.eigensystem` computes eigensystem from the auxiliary matrix or material parameters
+* :func:`.cover_matrix` computes field matrix to be used as an input or output material.
 
 Layer/stack computation
 +++++++++++++++++++++++
 
-* :func:`.layer_mat` for layer matrix calculation Mi=Fi.Pi.Fi^-1
-* :func:`.stack_mat` for stack matrix caluclation M = M1.M2.M3....
-* :func:`.system_mat` for system matrix calculation Fin^-1.M.Fout
+* :func:`.transfer_matrix` for layer matrix calculation Mi
+* :func:`.multiply_matrices` for matrix multiplication M = M1.M2.M3....
+* :func:`.system_matrix` for system matrix calculation Fi^-1.M.Ff
 
 Transmission/reflection calculation 
 +++++++++++++++++++++++++++++++++++
 
+* :func:`.scattering_matrix`
 * :func:`.transmit4x4` to work with the computed system  matrix
 * :func:`.transfer4x4` or :func:`.transfer` for higher level interface 
 
@@ -64,14 +104,20 @@ todo..
 from __future__ import absolute_import, print_function, division
 
 import numpy as np
+import math
 
 from dtmm2.conf import NCDTYPE,NFDTYPE, NUDTYPE, CDTYPE, FDTYPE, NUMBA_TARGET, \
                         NUMBA_PARALLEL, NUMBA_CACHE, NUMBA_FASTMATH, DTMMConfig, deprecation
 from dtmm2.rotation import  _calc_rotations_uniaxial, _calc_rotations, _rotate_diagonal_tensor, _rotate_tensor
 from dtmm2.linalg import  dotmdm, dotmm, inv, dotmv
-from dtmm2._linalg import _dotr2m, _dotr2v, _dotmr2
-from dtmm2.data import refind2eps
-from dtmm2.rotation import rotation_vector2, rotation_matrix, rotate_tensor, rotate_diagonal_tensor
+from dtmm2._linalg import _dotr2m, _dotr2v, _dotmr2, _dotjr2
+from dtmm2._linalg import _dotmm4,_addmms4
+from dtmm2.data import refind2eps, scalar2diagonal
+from dtmm2.rotation import rotation_vector2, rotation_matrix, rotate_tensor, \
+            rotate_diagonal_tensor, rotation_matrix_z, rotate_matrix,\
+                _rotate_field_columns,_rotate_field_rows, _rotate_matrix
+                    
+            
 from dtmm2.print_tools import print_progress
 
 import dtmm2.rotation as rotation
@@ -80,28 +126,103 @@ import numba as nb
 from numba import prange
 import time
 
-# free space impedance
-Z0 = 376.73031366857 
+from dtmm2._tmm import _auxiliary_matrix_eps_vec,_auxiliary_matrix_eps_mu_vec,\
+    _auxiliary_matrix_general_vec, _phase_matrix_vec, _eig_vec,\
+    _series_field_transfer_matrix,_eigenvalues_field_transfer_matrix,\
+    _epsilon_eigensystem_vec, _isotropic_eigensystem_vec, _beam_matrix_vec,\
+        _field_eigenvalues_vec,\
+            _eigenvalues_aux_vec,_epsilon_transfer_matrix_vec
 
-if NUMBA_PARALLEL == False:
-    prange = range
+from dtmm2._tmm import _auxiliary_matrix_eps,_copy_sorted, prange, Z0, sqrt, \
+POYNTING_NORM, _copy_sorted2, _alphaf_uniaxial
 
-#: default eigenfiled calculation method, can be any of AVAILABLE_FIELD_EIG_METHODS keys.
-FIELD_EIG_METHOD = "auto"
+#: default eigenfiled calculation method, can be any of AVAILABLE_FIELD_EIGENSYSTEM_METHODS keys.
+FIELD_EIGENSYSTEM_METHOD = "auto"
 
 #: maps eigenfield caluclation method string to integer
-AVAILABLE_FIELD_EIG_METHODS = {"auto" : 0,
+AVAILABLE_FIELD_EIGENSYSTEM_METHODS = {"auto" : 0,
                                "isotropic" : 1,
                                "uniaxial" : 2,
                                "biaxial" : 3,
-                               "general" : 4}
+                               "general" : 4,
+                               "beam" : 5}
 
-sqrt = np.sqrt
+DELTA_PLUS_MATRIX = np.zeros((2,4),CDTYPE)
+DELTA_PLUS_MATRIX[0,0] = 1
+DELTA_PLUS_MATRIX[1,2] = 1
+DELTA_MINUS_MATRIX = np.zeros((2,4),CDTYPE)
+DELTA_MINUS_MATRIX[0,1] = 1
+DELTA_MINUS_MATRIX[1,3] = 1
+
+DELTA_PLUS_DIAG = np.zeros((4,),CDTYPE)
+DELTA_PLUS_DIAG[0::2] = 1
+
+DELTA_MINUS_DIAG = np.zeros((4,),CDTYPE)
+DELTA_MINUS_DIAG[1::2] = 1
+
+TMM_SETTINGS = {"direction" : "->",
+                "flavor" : "m",
+                "norm" : "default"}
+
+def set_tmm_direction(s):
+    """Sets desired direction of propagation of the state vector m or f"""
+    old = TMM_SETTINGS["direction"]
+    if s in ("->","<-"):
+        TMM_SETTINGS["direction"] = s
+    else:
+        raise ValueError("Transfer direction should be either '->' or '<-'")
+    return old
+
+def get_tmm_direction():
+    """Returns direction of propagation of the state vector m or f"""
+    return TMM_SETTINGS["direction"]
+
+def set_tmm_flavor(s):
+    """Sets desired field vector flavor, either 'm' or 'f'"""
+    old = TMM_SETTINGS["flavor"]
+    if s in ("m","f"):
+        TMM_SETTINGS["flavor"] = s
+    else:
+        raise ValueError("Transfer flavor should be either 'm' or 'f'")
+    return old
+
+def get_tmm_flavor():
+    """Returns field vector flavor."""
+    return TMM_SETTINGS["flavor"]
+
+def set_tmm_field_norm(s):
+    """Sets desired normalization of the field vectors. This only affects
+    how cover matrices are normalized"""
+    old = TMM_SETTINGS["norm"]
+    if s in ("fresnel","default"):
+        TMM_SETTINGS["norm"] = s
+    else:
+        raise ValueError("Field norm should be either 'fresnel' or 'default'")
+    return old
+
+def get_tmm_field_norm():
+    """Returns field normalization name""" 
+    return TMM_SETTINGS["norm"]
 
 # available mode parameters.
 _mode_int = {"r" : +1, "t" : +1, 1 : 1, -1 : -1}
 _mode_int_none = {"b" : None, None : None}
 _mode_int_none.update(_mode_int)
+
+_m1 = np.array([[1.,0,0,0],
+         [0,1,0,0],
+         [0,0,1,0],
+         [0,0,0,1],
+         [0,0,0,0],
+         [0,0,0,0],
+         [0,0,0,0],
+         [0,0,0,0]])
+
+_m0 = np.array([[1.,0,0,0,0,0,0,0],
+               [0,0,0,0,0,1,0,0],
+               [0,0,1,0,0,0,0,0],
+               [0,0,0,0,0,0,0,1]])    
+
 
 def _mode_to_int_or_none(mode):
     try:
@@ -114,249 +235,1054 @@ def _mode_to_int(mode):
         return _mode_int[mode]
     except KeyError:
         raise ValueError("Invalid propagation mode '{}'.".format(mode))
-
-
-# low level implementations and worker functions
-#-----------------------------------------------
-
-@nb.njit([(NFDTYPE,NCDTYPE[:],NCDTYPE[:,:])])                                                                
-def _auxiliary_matrix_eps(beta,eps,Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4 for non-magnetic systems.
+        
+def asmat(mat, flavor = "m", copy = False):
+    """Returns a view (or copy) of the input matrix.
     
-    Electric permitivity tensor is assumed to be symmetric, while relative permeabiliity is unity.
+    Parameters
+    ----------
+    mat : (...,6,4) or (...,4,4) ndarray
+        Input field matrix (or scattering matrix) array
+    flavor : str
+        A single character or a combination of a character and '+' or '-':
+            'f','f+','f-' : column vectors f, f+ or f- (needs a 6x4 matrix)
+            'm','m+','m-' : column vectors m, m+ or m-
+            'z','z+','z-' : column vectors z, z+ or z- (needs a 6x4 matrix)
+            's+','s-' : scattering matrices S+,S- from a 4x4 S matrix 
+            't+','t-' : transmission coefficients matrices t+,t- from a 4x4 S matrix 
+            'r+','r-' : reflection coefficients matrices t+,t- from a 4x4 S matrix 
+    copy : bool, optional
+        Whether to copy data, instead of returning a slice view.
+        
+    Returns
+    -------
+    out : ndarray
+        A slice view into the requested matrix. No copy is made by default.
+        
+    Raises
+    ------
+    ValueError
+        In case the requested transform is not possible.
     """
-    #copy in case we are reusing eps memory for output
-    eps0 = eps[0]
-    eps1 = eps[1]
-    eps2 = eps[2]
-    eps3 = eps[3]
-    eps4 = eps[4]
-    eps5 = eps[5]
+    mat = np.asarray(mat, CDTYPE)
+    if flavor.startswith("f") or flavor.startswith("z"):
+        allowed_shapes = [(6,4)]
+    elif flavor.startswith("m"):
+        allowed_shapes = [(6,4),(4,4)]
+    else: 
+        allowed_shapes = [(4,4)]
+
+    if mat.shape[-2:] not in allowed_shapes:
+        raise ValueError(f"Matrix shape is different from the allowed shape {allowed_shapes}")
+        
+    if flavor.startswith("m"):
+        if mat.shape[-2] == 6:
+            mat = mat[...,1:5,:]
+    elif flavor.startswith("z"):
+        mat = mat[...,0::5,:]
+                  
+    if flavor in ("f","m","z","s"):
+        out = mat
+    elif flavor in ("f+","m+","s+","z+"):
+        out = mat[...,::2]
+    elif flavor in ("f-","m-","s-","z-"):
+        out = mat[...,1::2]  
+    elif flavor == "t":
+        out = mat[...,0::2,:] 
+    elif flavor == "t+":
+        out = mat[...,0::2,0::2]  
+    elif flavor == "t-":
+        out = mat[...,1::2,1::2] 
+    elif flavor == "r":
+        out = mat[...,1::2,:]     
+    elif flavor == "r+":
+        out = mat[...,1::2,0::2]  
+    elif flavor == "r-":
+        out = mat[...,0::2,1::2]          
+    else:
+        raise ValueError(f"Invalid flavor '{flavor}'.")
+    if copy:
+        return out.copy()
+    else:
+        return out
+        
+def asfmat(fmat, copy = False):
+    return asmat(fmat,"f", copy)
+        
+def asmmat(fmat, copy = False):
+    return asmat(fmat,"m",copy)
     
-    eps2m = 1./eps2
-    eps4eps2m = eps4*eps2m
-    eps5eps2m = eps5*eps2m
+def aszmat(fmat, copy = False):
+    return asmat(fmat,"z",copy)
     
-    Lm[0,0] = (-beta*eps4eps2m)
-    Lm[0,1] = 1.-beta*beta*eps2m
-    Lm[0,2] = (-beta*eps5eps2m)
-    Lm[0,3] = 0.
-    Lm[1,0] = eps0- eps4*eps4eps2m
-    Lm[1,1] = Lm[0,0]
-    Lm[1,2] = eps3- eps5*eps4eps2m
-    Lm[1,3] = 0.
-    Lm[2,0] = 0.
-    Lm[2,1] = 0.
-    Lm[2,2] = 0.
-    Lm[2,3] = -1. 
-    Lm[3,0] = (-1.0*Lm[1,2])
-    Lm[3,1] = (-1.0*Lm[0,2])
-    Lm[3,2] = beta * beta + eps5*eps5eps2m - eps1  
-    Lm[3,3] = 0.  
+def asvec(vec, flavor = "m", copy = False):
+    """Returns a view (or copy) of the input vector.
+    
+    Parameters
+    ----------
+    vec : (...,6) or (...,4) ndarray
+        Input field vector f or m, or amplitude vector a or s
+    flavor : str
+        A single character or a combination of a character and '+' or '-': 
+            'f' : f vector
+            'm' : m vector view of f
+            'z' : z vector view of f
+            'e' : e vector view of f
+            'h' : h vector view of f 
+            'a+','a-' : vectors a+ or a- view of a
+            's+','s-' : vectors s+ or s- view of s      
+    copy : bool, optional
+        Whether to copy data, instead of returning a slice view.
+        
+    Returns
+    -------
+    out : ndarray
+        A slice view into the requested matrix. No copy is made by default.
+        
+    Raises
+    ------
+    ValueError
+        In case the requested transform is not possible.
+    """
+    vec = np.asarray(vec, CDTYPE)
+    
+    if flavor.startswith("f") or flavor.startswith("z"):
+        allowed_shapes = (6,)
+    elif flavor.startswith("m") or flavor.startswith("h") or flavor.startswith("e"):
+        allowed_shapes = (6,4)
+    else:
+        allowed_shapes = (4,)
+        
+    if vec.shape[-1] not in allowed_shapes:
+        raise ValueError(f"Vector shape[-1] is different from the allowed shapes {allowed_shapes}")
+        
+    if flavor.startswith("m"):
+        if vec.shape[-1] == 6:
+            vec = vec[...,1:5]
+    elif flavor.startswith("z"):
+        vec = vec[...,0::5]
+
+    elif flavor.startswith("a") or flavor.startswith("s"):
+        if vec.shape[-1] != 4:
+            raise ValueError(f"Invalid vector shape for flavor '{flavor}'")        
+            
+    if flavor in ("f","m","a","z","s"):
+        return vec
+    elif flavor in ("a+","m+","s+"):
+        return vec[...,::2]
+    elif flavor in ("a-","m-","s-"):
+        return vec[...,1::2]  
+    elif flavor == "e":
+        if vec.shape[-1] == 4:
+            return vec[...,0::2]
+        else:
+            return vec[...,1::2]
+    elif flavor == "h":
+        if vec.shape[-1] == 4:
+            return vec[...,-1::-2]
+        else:
+            return vec[...,-2::-2]
+    else:
+        raise ValueError(f"Invalid flavor '{flavor}'.")
  
-    
-@nb.njit([(NFDTYPE,) + (NCDTYPE,)*36 + (NCDTYPE[:,:],)])          
-def _auxiliary_matrix_m(beta,
-                        m11,m12,m13,m14,m15,m16,
-                        m21,m22,m23,m24,m25,m26,
-                        m31,m32,m33,m34,m35,m36,
-                        m41,m42,m43,m44,m45,m46,      
-                        m51,m52,m53,m54,m55,m56, 
-                        m61,m62,m63,m64,m65,m66, 
-                        Lm):
-    
-    d = m33 * m66 - m36 * m63
-    
-    a31 = (m61 * m36 - m31 * m66)/ d 
-    a32 = ((m62-beta) * m36 - m32 * m66)/d 
-    a34 = (m64 * m36 - m34 * m66) / d
-    a35 = (m65 * m36 - (m35 + beta)* m66) / d
-    a61 = (m63 * m31 - m33 * m61)/ d
-    a62 = (m63 * m32 - m33 * (m62 - beta)) / d
-    a64 = (m63 * m34 - m33 * m64) / d
-    a65 = (m63 * (m35 + beta) - m33 * m65) / d
-    
-    d21 = m11 + m13 * a31 + m16 * a61
-    d23 = m12 + m13 * a32 + m16 * a62
-    d24 = -(m14 + m13 * a34 + m16 * a64)
-    d22 = m15 + m13 * a35 + m16 * a65
-    d41 = m21 + m23* a31 + (m26 - beta) * a61
-    d43 = m22 + m23 * a32 + (m26-beta) * a62
-    d44 = -(m24 + m23*a34 + (m26 - beta) * a64)
-    d42 = m25 + m23*a35 + (m26 - beta) * a65
-    d31 = -(m41 + m43*a31 + m46 * a61)
-    d33 = -(m42 + m43 * a32 + m46* a62)
-    d34 = m44 + m43*a34 + m46 * a64
-    d32 = -(m45 + m43 * a35 + m46 * a65)
-    d11 = m51 + (m53 + beta) * a31 + m56 * a61
-    d13 = m52 + (m53 + beta) * a32 + m56 * a62
-    d14 = -(m54 + (m53 + beta) * a34 + m56 * a64)
-    d12 = m55 + (m53 + beta) * a35 + m56 * a65
-    
-    Lm[0,0] = d11
-    Lm[0,1] = d12
-    Lm[0,2] = d13
-    Lm[0,3] = -d14
-    Lm[1,0] = d21
-    Lm[1,1] = d22
-    Lm[1,2] = d23
-    Lm[1,3] = -d24
-    Lm[2,0] = d31
-    Lm[2,1] = d32
-    Lm[2,2] = d33
-    Lm[2,3] = -d34    
-    Lm[3,0] = -d41
-    Lm[3,1] = -d42
-    Lm[3,2] = -d43
-    Lm[3,3] = d44      
-    
+def asfvec(fvec, copy = False):
+    return asvec(fvec, "f", copy)     
+ 
+def aszvec(fvec, copy = False):
+    return asvec(fvec, "z", copy)   
+ 
+def asmvec(fvec, copy = False):
+    return asvec(fvec, "m", copy)
 
-@nb.njit([(NFDTYPE,NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:])])                                                                
-def _auxiliary_matrix_eps_mu(beta,eps, mu, Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4 for magnetic systems.
+def asevec(fvec, copy = False):
+    return asvec(fvec, "e", copy)
+
+def ashvec(fvec, copy = False):
+    return asvec(fvec, "h", copy)
+
+def auxiliary_matrix(beta = None, phi = None, epsilon = None, mu = None, 
+                     rho= None, rho_prime = None, angles = None, flavor = None, out = None):
+    """Computes auxiliary matrix L for refraction in a plane determined by the
+    wave propagation vector (beta_x,beta_y) = beta(cos(phi),sin(phi))
+    For symmetric tensors and non-magnetic systems it computes Eq. 57 [Petelin], 
+    for any other case (magnetic or with optical activity or for non-symmetric
+    tensors) it takes the form of Eq. 23 [Berreman].
     
-    The permitivity and permeability tensors are both assumed to be symmetric.
+    Broadcasting rules apply. 
     
-    See [Berreman] for details.
+    Parameters
+    ----------
+    beta : float
+        The plane wave beta parameter (size of the propagation vector)
+    phi : float, optional
+        Orientation of the refraction plane with respect to the x axis.
+    epsilon : ndaray
+        The permitivity tensor. Must be defined as a 6-component vector
+        (eps_xx,eps_yy,eps_zz,eps_xy,eps_xz,eps_yz). If any of the rho or rho_prime
+        are set, it must be written as a 3x3 matrix instead.
+    mu : ndaray, optional
+        The permeability tensor. Must be defined as a 6-component vector
+        (mu_xx,mu_yy,mu_zz,mu_xy,mu_xz,mu_yz). If any of the rho or rho_prime
+        are set, it must be written as a 3x3 matrix instead.       
+    rho : ndaray, optional
+        A 3x3 matrix describing optical activity relation between B and E, as 
+        per Eq.6 [Berreman]
+    rho_prime : ndaray, optional
+        A 3x3 matrix describing optical activity relation between D and H, as 
+        per Eq.6 [Berreman] 
+    angles : ndarray
+        A three-component vector describing the Three Euler angles for rotation
+        of the tensors (or matrices) epsilon, mu, rho and rho_prime.
+    flavor : str, optional
+        Either 'm' (default) or 'f'. If set to 'f', it returns a matrix of shape 
+        6x4, where the inner 4x4 matrix describes the usual L matrix, while the
+        first row and last rows are the rows of Pz matrix (Eq. 19).
+    out : ndarray, optional
+        Output array
+       
+    Returns
+    -------
+    out : ndarray
+        A 4x4 or a 6x4 matrix, depending on the flavor setting.
     """
-    m11 = eps[0] #eps11
-    m22 = eps[1] #eps22
-    m33 = eps[2] #eps33
-    m12 = eps[3] #eps12
-    m21 = eps[3] #eps is symmetric
-    m13 = eps[4] #eps13
-    m31 = eps[4] #eps is symmetric
-    m23 = eps[5] #eps23
-    m32 = eps[5] #eps is symmetric
+    beta, phi = _default_beta_phi(beta,phi)
+    
+    if flavor is None:
+        flavor = get_tmm_flavor()
+        
+    if flavor == "m":
+        _dummy = _dummy_array44
+    elif flavor == "f":
+        #returns also Pz matrix
+        _dummy = _dummy_array64
+    elif flavor == "z":
+        _dummy = _dummy_array24
+    else:
+        raise ValueError(f"Unknown flavor: '{flavor}'")
+        
+    if rho is None and rho_prime is None:
+        epsilon, angles = _default_epsilon_angles(epsilon, angles)
+        if mu is None:
+            # nonmagnetic symmetric tensors
+            return _auxiliary_matrix_eps_vec(beta,phi,epsilon,angles,_dummy,out)
+        else:
+            # magnetic symmetric tensors
+            return _auxiliary_matrix_eps_mu_vec(beta,phi,epsilon,mu,angles,_dummy,out)
+    else:
+        angles = _default_angles(angles)
+        # general case with optical activity
+        return _auxiliary_matrix_general_vec(beta,phi,epsilon,mu,rho,rho_prime,angles,_dummy,out)
+    
+def general_eigensystem(aux, flavor = None, **kwargs):
+    """Computed the alpha vector and field matrix F from the 6x4 or 4x4 auxiliary 
+    matrix. It solves the eigenvalue problem Eq. 6 [Petelin] using numerical
+    eigensolver. For uniaxial or biaxial non-magnetic systems use 
+    :func:`epsilon_eigensystem`, which uses analytical approach. For isotropic
+    magnetic systems, you can use :func:`isotropic_eigensystem`
+    
+    If aux matrix is calculated using flavor = "m" it returns the F matrix with 
+    eigenvectors m =(Ex,Hy,Ey,Hx)^T
+    If aux matrix is calculated using flavor = "f" it returns the F matrix with 
+    eigenvectors f = (Hz,Ex,Hy,Ey,Hx,Ez)^T
+    
+    Parameters
+    ----------
+    aux : ndarray
+        Auxiliary matrix L. Can be a 4x4 or a 6x4 matrix.
+    flavor : str, optional
+        Output flavor, either 'm' or 'f'. If not set, flavor is determined
+        from get_tmm_flavor()
+        
+    Returns
+    -------
+    alpha, F : ndarray, ndarray
+        An eigenvalue (alpha) vector and the field matrix F
+    """
+    if flavor is None:
+        flavor = get_tmm_flavor()
+    
+    if flavor.startswith("f"):
+        if aux.shape[-2] != 6:
+            raise ValueError(f"Invalid input matrix for a given flavor '{flavor}'")
+            
+    if get_tmm_field_norm() == "fresnel":
+        if aux.shape[-2] != 6:
+            raise ValueError("Fresnel normalization requires 6x4 input matrix")
+    
+    with np.errstate(all='ignore'):
+        alpha, F = _eig_vec(aux,**kwargs)
+    out = alpha, asmat(F, flavor)
+    return out
+
+def general_eigensystem_inv(*args,**kwargs):
+    """Same as general_eigensystem, but returns also the inverse of the field matrix"""
+    out = kwargs.pop("out", None)
+    if out is not None:
+        a,f,fi = out
+        kwargs["out"] = (a,f)
+        general_eigensystem(*args,**kwargs)
+        inv(f, out = fi)
+    else:
+        a,f = general_eigensystem(*args,**kwargs)
+        fi = inv(f)
+    return a,f,fi
+
+def isotropic_eigensystem(beta = None, phi = None, n = 1, mu = None, flavor = None, **kwargs):
+    if n is not None:
+        if mu is None:
+            mu = 1.
+        epsilon = n**2/mu
+    if flavor is None:
+        flavor = get_tmm_flavor()    
+    beta, phi = _default_beta_phi(beta,phi)
+    rv = rotation_vector2(phi)    
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44
+    a, f  = _isotropic_eigensystem_vec(beta,phi,rv,epsilon,mu,_dummy_array,**kwargs)
+    return a, asmat(f,flavor = flavor)
+
+def isotropic_eigensystem_inv(*args,**kwargs):
+    """Same as isotropic_eigensystem, but returns also the inverse of the field matrix"""
+    out = kwargs.pop("out", None)
+    if out is not None:
+        a,f,fi = out
+        kwargs["out"] = (a,f)
+        isotropic_eigensystem(*args,**kwargs)
+        inv(f, out = fi)
+    else:    
+        a,f = isotropic_eigensystem(*args,**kwargs)
+        fi = inv(f)
+    return a,f,fi
+    
+def epsilon_eigensystem(beta = None, phi = None,  epsilon = None, angles = None, flavor = None, symmetry = "auto", **kwargs):
+    """Computes alpha and field arrays (eigen values and eigen vectors arrays).
+    
+    
+    The computation is quivalent to:
+    
+    >>> alpha, F = eigensystem(auxiliary_matrix(epsilon = epsilon, angles = angles,beta = beta, phi = phi))
+    
+    If flavor is "m" it returns the F matrix with eigenvectors m =(Ex,Hy,Ey,Hx)^T
+    If flavor is "f" it returns the F matrix with eigenvectors f = (Hz,Ex,Hy,Ey,Hx,Ez)^T
+    
+    Broadcasting rules apply.
+    
+    Parameters
+    ----------
+    beta : float, optional
+        The beta parameter of the field (defaults to 0.)
+    phi : float, optional
+        The phi parameter of the field (defaults to 0.)
+    epsilon : (...,3) array or (..., 6) array, optional
+        Permitivity tensor eigenvalues array (defaults to unity), or full dielectric
+        tensor array (diagonal and off-diagonal values)
+    angles : (...,3) array, optional
+        Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)) for 
+        rotation of the epsilon tensor to laboratory frame.
+    out : (ndarray,ndarray), optional
+        Output arrays.
+       
+    Returns
+    -------
+    alpha, fieldmat: (ndarray, ndarray)
+        Eigen values and eigen vectors arrays. 
+        
+    Notes
+    -----
+    This is the preffered way of computing the field matrices for isotropic and
+    uniaxial symmetry for non-magnetic systems, for which we use algebraic
+    equations instead of numerical eig solver. 
+    """
+
+    if flavor is None:
+        flavor = get_tmm_flavor()   
+
+    beta, phi = _default_beta_phi(beta,phi)
+    epsv, epsa = _default_epsilon_angles(epsilon, angles)
+    case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[symmetry]
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44
+    a, f  = _epsilon_eigensystem_vec(case,beta,phi,epsv,epsa,_dummy_array,**kwargs)
+
+    return a, asmat(f,flavor = flavor)
+        
+def epsilon_eigenvalues(beta = None, phi = None,  epsilon = None, angles = None, flavor = None, symmetry = "auto",**kwargs):
+    if flavor is None:
+        flavor = get_tmm_flavor()    
+    beta, phi = _default_beta_phi(beta,phi)
+    
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44
+    case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[symmetry]
+    epsv, epsa = _default_epsilon_angles(epsilon, angles)
+    out  = _field_eigenvalues_vec(case,beta,phi,epsv,epsa,_dummy_array,**kwargs)
+    return out
+
+def epsilon_transfer_matrix(kd, beta = None, phi = None,  epsilon = None, angles = None, flavor = None, symmetry = "auto",**kwargs):
+    if flavor is None:
+        flavor = get_tmm_flavor()    
+    beta, phi = _default_beta_phi(beta,phi)
+    
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44
+    case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[symmetry]
+    epsv, epsa = _default_epsilon_angles(epsilon, angles)
+    out  = _epsilon_transfer_matrix_vec(case,kd,beta,phi,epsv,epsa,_dummy_array,**kwargs)
+    return out
+
+def epsilon_eigenvalues_aux(beta = None, phi = None,  epsilon = None, angles = None, flavor = None, symmetry = "auto", **kwargs):
+    if flavor is None:
+        flavor = get_tmm_flavor()    
+    beta, phi = _default_beta_phi(beta,phi)
+    
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44 
+    epsv, epsa = _default_epsilon_angles(epsilon, angles)
+    
+    case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[symmetry]
+    out = _eigenvalues_aux_vec(case,beta,phi,epsv,epsa,_dummy_array,**kwargs)
+    
+    return out
+    
+def eigensystem(*args, **kwargs):
+    if len(args) == 0:
+        return epsilon_eigensystem(**kwargs)
+    else:
+        return general_eigensystem(*args,**kwargs)
+
+def eigensystem_inv(*args,**kwargs):
+    """Computes eigensystem and the inverse of the egenvector matrix. 
+    This is equivalent to:
+    
+    >>> a,f = eigensystem(...)
+    >>> fi = inv(f)
+    """
+    out = kwargs.pop("out", None)
+    if out is not None:
+        a,f,fi = out
+        kwargs["out"] = (a,f)
+        eigensystem(*args,**kwargs)
+        inv(asmmat(f), out = fi)
+    else:
+        a,f = eigensystem(*args,**kwargs)
+        fi = inv(asmmat(f))
+    return a,f,fi
+    
+def eigenvalues(*args,**kwargs):
+    if len(args) == 0:
+        return epsilon_eigenvalues(**kwargs)  
+    else:
+        out = kwargs.pop("out", None)
+        if out is not None:
+            out = out, None
+            kwargs["out"] = out
+        return general_eigensystem(*args,**kwargs)[0]
+
+def eigenvalues_aux(*args,**kwargs):
+    if len(args) == 0:
+        return epsilon_eigenvalues_aux(**kwargs)  
+    else:
+        out = kwargs.pop("out", None)
+        if out is not None:
+            raise ValueError("Specifying output array out is not supported")
+        alpha = general_eigensystem(*args,**kwargs)[0]
+        return alpha, args[0]
+  
+def cover_matrix(**kwargs):
+    """Returns the cover matrix using :func:`.eigensystem` 
+    """
+    normalize = True if get_tmm_field_norm() == "default" else False
+    out = kwargs.pop("out",None)
+    if out is not None:
+        kwargs["out"] = (None,out)
+    _, f = eigensystem(**kwargs)
+    if normalize == True:
+        # intensity normalization
+        normalize_field_matrix(f,out = f)
+    return f
+
+def isotropic_cover_matrix(**kwargs):
+    """Returns the cover matrix using :func:`.isotropic_eigensystem` 
+    """
+    normalize = True if get_tmm_field_norm() == "default" else False
+    out = kwargs.pop("out",None)
+    if out is not None:
+        kwargs["out"] = (None,out)
+    _, f = isotropic_eigensystem(**kwargs)
+    if normalize == True:
+        # intensity normalization
+        normalize_field_matrix(f,out = f)
+    return f
+
+def beam_matrix(beta = None, phi = None, n = 1, mu = None, flavor = None):
+    if n is not None:
+        if mu is None:
+            mu = 1.
+        epsilon = n**2/mu
+    if flavor is None:
+        flavor = get_tmm_flavor()    
+    beta, phi = _default_beta_phi(beta,phi)
+    rv = rotation_vector2(phi)    
+    _dummy_array = _dummy_array64 if flavor.startswith("f") else _dummy_array44
+    f  = _beam_matrix_vec(beta,phi,rv,epsilon,mu,_dummy_array)
+    return asmat(f,flavor = flavor)
+
+def field_matrix(*args,**kwargs):
+    _, f = eigensystem(*args,**kwargs)
+    return f
+
+def isotropic_field_matrix(*args,**kwargs):
+    _, f = isotropic_eigensystem(*args,**kwargs)
+    return f
+
+def alpha_matrix(*args,**kwargs):
+    a, _ = eigensystem(*args,**kwargs)
+    return a
+
+def isotropic_alpha_matrix(*args,**kwargs):
+    a, _ = isotropic_eigensystem(*args,**kwargs)
+    return a
+
+@nb.vectorize([NCDTYPE(NFDTYPE,NCDTYPE)], target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                                   
+def _alpha_scalar_vec(beta,n):
+    return np.sqrt(n**2-beta**2)
+
+def alpha_scalar(beta = 0, n = 1, **kwargs):
+    return _alpha_scalar_vec(beta,n,**kwargs)
+    
+def transfer_matrix(kd, *matrices, method = "eigensystem", overwrite_x = False, **kwargs):
+    """Computes field transfer matrix M using either analytical approach
+    from the field matrix (Eq 12. [1]) , or a numerical approach from the 
+    auxiliary matrix (Eq. 26). The choice of the method is set by the 'method' 
+    argument. Whether it treats forward transform or backward transform is defined
+    by the set_transfer_direction 
+    
+    Set transform direction:
+    
+    >>> tmm.set_transfer_direction("->") # forward transform
+    >>> tmm.set_transfer_direction("<-") # backward transform
+    
+    Perform calculation:
+    
+    >>> alpha, F = tmm.eigensystem(...)
+    >>> M = transfer_matrix(1,alpha,F)
+    
+    or
+    
+    >>> eig = eigensystem(,,,)
+    >>> M =transfer_matrix(1,eig)  
+    
+    or
+    
+    >>> aux = auxiliary_matrix(...)
+    >>> M = transfer_matrix(0.1,aux, method = "numerical", order = 2) 
+    
+    Parameters
+    ----------
+    
+    kd : float
+        The relative phase propagation distance (wavenumber k times distance d)
+    matrices: [(ndarray,ndarray)] or [ndarray,...]
+        Input depends on the method selection. For 'analytical' method, matrices
+        should constist of either a single element [(alpha, F)] or [(alpha, F, Fi)] 
+        as returned from the eigensolver, or two or three individual arrays: [alpha, F] or
+        [alpha, F, Fi]. For 'numerical' method, matrices is the auxiliary matrix
+    method : str, optional
+        Either 'eigensystem' (default) or 'eigenvalues' or 'numerical'
+    **kwargs
+        For the "numerical" method, the function accepts 'order' kwarg, that 
+        defines the order of series expansion.
+        
+    Returns
+    -------
+    out : ndarray
+        The field transfer matrix M
+        
+    """
+    
+    if method in ("eigensystem",):
+        out = kwargs.pop("out",None)
+        if len(matrices) == 1:
+            matrices = matrices[0]
+            if len(kwargs)>0:
+                raise ValueError("Invalid usage of kwargs")
+        elif len(matrices) == 0:
+            return epsilon_transfer_matrix(kd,**kwargs)
+            
+        if len(matrices) == 3:
+            alpha, F, Fi = matrices
+        elif len(matrices) == 2:
+            alpha, F = matrices
+            Fi = inv(asmmat(F))
+        else:
+            raise ValueError("No valid input matrices.")
+            
+        _out = alpha if overwrite_x else None
+        phi = phase_matrix(alpha, kd, out = _out)
+        
+        if out is None:
+            out = F if overwrite_x else None
+        return dotmdm(F,phi,Fi, out = out)
+    
+    elif method in ("eigenvalues",):
+        out = kwargs.pop("out",None)
+        if len(matrices) == 1:      
+            matrices = matrices[0]
+            if len(kwargs)>0:
+                raise ValueError("Invalid usage of kwargs")
+        elif len(matrices) == 0:
+            matrices  = eigenvalues_aux(**kwargs) 
+            overwrite_x = True
+            if out is None:
+                out = matrices[1]
+            
+        if len(matrices) == 2:
+            alpha, L = matrices
+            if out is None:
+                out = L if overwrite_x else None   
+                
+            kwargs = {"out" : out} if out is not None else {}
+            return _eigenvalues_field_transfer_matrix(kd, alpha, L, **kwargs)
+        else:
+            raise ValueError("Input must be a valid eigenvalue matrix and the auxiliary matrix.")            
+
+    elif method in ("numerical",):
+        order = kwargs.pop("order",2)
+        if len(matrices) == 1:
+            out = kwargs.pop("out",None)
+            L, = matrices
+            if len(kwargs)>0:
+                raise ValueError("Invalid usage of kwargs")
+        elif len(matrices) == 0:
+            L = auxiliary_matrix(**kwargs)
+            overwrite_x = True
+            out = kwargs.pop("out",L)
+        else:
+            raise ValueError("Input must be a valid auxiliary matrix.")
+        if out is None:
+            out = L if overwrite_x else None  
+        kwargs = {"out" : out} if out is not None else {}
+        return _series_field_transfer_matrix(kd, L, order, **kwargs)
+    else: 
+        raise ValueError(f"Invalid method '{method}'")
+        
+DIAGONAL_MATRIX = np.ones(4,dtype = CDTYPE)
+IDENTITY_MATRIX = np.eye(4,dtype = CDTYPE)
+IDENTITY_MATRIX6 = np.zeros((6,4),dtype = CDTYPE)
+IDENTITY_MATRIX6[1:5] = IDENTITY_MATRIX
+
+def _get_out(a,b,out):
+    if out is not None and np.broadcast(a,b).shape == out.shape:
+        return out
+    
+def multiply_matrices(matrices):
+    """Perform matrix multiplication according to Eq. 21 or Eq 22 [1]. That is,
+    For forward transform it performs Mn...M2.M1, for backward transform, it
+    performs M1.M2...Mn. Use :func:`set_tmm_direction` to define transform direction.
+    
+    
+    Parameters
+    ----------
+    matrices : iterable
+        Any kind of iterable object that yields (...6,4) or (...,4,4) matrices
+        
+    Returns
+    -------
+    out : ndarray
+        Output (...6,4) or (...,4,4) transfer matrix
+    """    
+
+    #just to make it work, return identity matrix
+
+    if get_tmm_direction() == "<-":
+        reverse = True
+    else:
+        reverse = False
+
+    _a = None
+    
+    a64 = None
+    
+    for i,a in enumerate(matrices):
+        if _a is None:
+            if reverse:
+                a64 = a
+            _out = dotmm(IDENTITY_MATRIX, IDENTITY_MATRIX) 
+        else:
+            _a = asmmat(_a)
+            if reverse:
+                _out = dotmm(_out,_a)
+            else:
+                _out = dotmm(_a,_out)
+        _a = a
+        if not reverse:
+            a64 = a
+        
+    if a64 is not None:
+        # only the last (or first) matrix is allowed to be 6x4,     
+        _out = dotmm(a64,_out)
+    
+        return _out
+    
+@nb.vectorize([NCDTYPE(NCDTYPE,NFDTYPE)], target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                                   
+def phase_scalar(alpha,kd):
+    return np.exp(NCDTYPE(1j)*kd*alpha)
+                       
+def phase_matrix(alpha, kd, out = None):
+    """Computes a diagonal matrix from eigenvalue matrix alpha 
+    and wavenumber. 
+    
+    The output is a diagonal, that is, a vector of length 4, depending on
+    the input alpha array.
+    
+    Broadcasting rules apply.
+    
+    Parameters
+    ----------
+    alpha : array
+        The eigenvalue alpha array of shape (...,4).
+    kd : float
+        The kd phase value (layer thickness times wavenumber in vacuum).
+    out : ndarray, optional
+        Output array where results are written.
+        
+    Returns
+    -------
+    diag : array
+        Phase diagonal matrix of shape (...,4).
+    """     
+    return _phase_matrix_vec(alpha,kd, out = out) 
+
+
+def delta_plus_matrix():
+    return DELTA_PLUS_MATRIX
+
+def delta_minus_matrix():
+    return DELTA_MINUS_MATRIX
+
+def projection_matrix(fmat, flavor = "m+"):
+    """Computres projection matrices for conversion from m (or f) vectors.
+    Equations 15,17 and 18 [Petelin]
+    
+    Parameters
+    ----------
+    fmat : ndarray
+        The field matrix F
+    flavor : str
+        Projection matrix flavor defines output space coordinates. Either
+        'a+' for P_a^+, 'm+' for P_m^+, 'a-' for P_a^-, and 'm-' for P_m^-.
+        If the field matrix is of shape 6x4, then top and bottom rows are for
+        the z components. Option 'z' gives you P_z matrix. You can also use
+        'f+', 'f-', 'z+', 'z-'. 
+    """ 
+    if flavor.startswith("m"):
+        if flavor == "m+":
+            d = DELTA_PLUS_DIAG
+        elif flavor == "m-":
+            d = DELTA_MINUS_DIAG
+        elif flavor != "m":
+            raise ValueError(f"Unknown flavor {flavor}")
+            
+        fmat = asmmat(fmat)
+        fmati = inv(fmat)
+        if flavor == "m":
+            return dotmm(fmat,fmati)
+        else:
+            return dotmdm(fmat,d,fmati)
+    
+    elif flavor.startswith("f"):
+        if fmat.shape[-2] != 6:
+            raise ValueError(f"Invalid field matrix for a given flavor {flavor}.")
+        if flavor == "f+":
+            d = DELTA_PLUS_DIAG
+        elif flavor == "f-":
+            d = DELTA_MINUS_DIAG
+        elif flavor != "f":
+            raise ValueError(f"Unknown flavor {flavor}")
+        fmati = inv(asmmat(fmat))
+        if flavor == "f":
+            return dotmm(fmat,fmati)
+        else:
+            return dotmdm(fmat,d,fmati)
+    
+    elif flavor.startswith("a"):
+        fmat = asmmat(fmat)
+        fmati = inv(fmat)
+        if flavor == "a":
+            return fmati
+        elif flavor == "a+":
+            dmat = DELTA_PLUS_MATRIX
+        elif flavor == "a-":
+            dmat = DELTA_MINUS_MATRIX
+        else:
+            raise ValueError(f"Unknown flavor {flavor}")
+        return dotmm(dmat,fmati)  
+    
+    elif flavor.startswith("z"):
+        if fmat.shape[-2] != 6:
+            raise ValueError(f"Invalid field matrix for a given flavor {flavor}.")
+            
+        zmat = aszmat(fmat)
+
+        if flavor == "z+":
+            d = DELTA_PLUS_DIAG
+        elif flavor == "z-":
+            d = DELTA_MINUS_DIAG
+        elif flavor != "z":
+            raise ValueError(f"Unknown flavor {flavor}")
+        fmati = inv(asmmat(fmat))
+        if flavor == "z":
+            return dotmm(zmat,fmati)
+        else:
+            return dotmdm(zmat,d,fmati)
+        
+def system_matrix(M = None, Fi = None, Ff = None, Fi_i = None, Ff_i = None,  out = None):
+    """Computes a system matrix from a characteristic matrix. 
+    For backward transfer it does Fin-1.C.Fout
+    For forward transfer it does Fout-1.C.Fin
+    
+    Parameters
+    ----------
+    M : (...,4,4) array, optional
+        Characteristic matrix.
+    Fi : (...,4,4) array
+        Input field matrix array.
+    Ff : (...,4,4) array
+        Output field matrix array.
+    Fi_i : (...,4,4) array, optional
+        Inverse of the input field matrix array.
+    Ff_i : (...,4,4) array, optional
+        Inverse of the output field matrix array.    
+    out : ndarray, optional
+        Output array where results are written.
+              
+    Returns
+    -------
+    out : (...,4,4) ndarray
+        System matrix
+    """
+    cmat = M
+    fmatin = Fi
+    fmatini = Fi_i
+    fmatout = Ff
+    fmatouti = Ff_i
+    
+    if get_tmm_direction() == "->":
+        #matrices roles are reversed
+        fmatin, fmatini, fmatout, fmatouti = fmatout, fmatouti, fmatin ,fmatini
+        
+    if fmatini is None:
+        if fmatin is None:
+            fmatin = f_iso()
+            
+        fmatin = asmmat(fmatin)
+        fmatini = inv(fmatin)
+    if fmatout is None:
+        if fmatouti is not None:
+            fmatout = inv(fmatouti)
+        else:
+            fmatout = fmatin
+            
+    fmatout = asmmat(fmatout)
+    
+    
+    if cmat is not None:
+        cmat = asmmat(cmat)
+        out = dotmm(fmatini,cmat,out = out)
+        return dotmm(out,fmatout,out = out)
+        # if cmat.shape[-1] == 8:
+        #     dotmm(fmatini,cmat[...,0:4,0:4],out = cmat[...,0:4,0:4])
+        #     dotmm(cmat[...,0:4,0:4],fmatout,out = cmat[...,0:4,0:4])
+        #     dotmm(fmatini,cmat[...,4:8,4:8],out = cmat[...,4:8,4:8])
+        #     dotmm(cmat[...,4:8,4:8],fmatout,out = cmat[...,4:8,4:8])
+        #     if out is None:
+        #         out = np.empty_like(cmat[...,0:4,0:4])
+            
+        #     out[...] = dotmm(_m0,dotmm(cmat,_m1))
+        #     return out
+
+        # else:
+        #     out = dotmm(fmatini,cmat,out = out)
+        #     return dotmm(out,fmatout,out = out)  
+    else:
+        return dotmm(fmatini,fmatout,out = out)
+          
+def scattering_matrix(A, flavor = "s", out = None):
+    """Computes a 4x4 scattering matrix.
+    
+    Parameters
+    ----------
+    A : (...,4,4) array
+        System matrix.
+    flavor : str, optional
+        Matrix flavor, can be any of s,s+,s-,t,t+,t-,r,r+,r-. 
+
+    out : ndarray, optional
+        Output array where results are written.
+    """
+    smat = A
+    m1 = np.zeros_like(smat)
+    m2 = np.zeros_like(smat)
+    #fill diagonals
+    if get_tmm_direction() == "<-":
+        for i in range(smat.shape[-1]//2):
+            m1[...,i*2+1,i*2+1] = 1.
+            m2[...,i*2,i*2] = -1.
+        m1[...,:,0::2] = -smat[...,:,0::2]
+        m2[...,:,1::2] = smat[...,:,1::2]
+    else:
+        for i in range(smat.shape[-1]//2):
+            m1[...,i*2,i*2] = 1.
+            m2[...,i*2+1,i*2+1] = -1.   
+        m1[...,:,1::2] = -smat[...,:,1::2]
+        m2[...,:,0::2] = smat[...,:,0::2]
+
+    m1 = inv(m1)
+    
+    if flavor.startswith("s"):
+        f2 = flavor
+        f1 = "s"
+    elif flavor in ("t+","r-"):
+        f1 = "t"
+        f2 = "s" + flavor[1:]
+    elif flavor in ("t-","r+"):
+        f1 = "r"
+        f2 = "s" + flavor[1:]  
+    else:
+        raise ValueError(f"Invalid scattering matrix flavor '{flavor}'")
+        
+    return dotmm(asmat(m1,f1),asmat(m2,f2), out = out)
+
+def transmission_matrix(S, direction = None, out = None):
+    if direction is None: 
+        direction = get_tmm_direction() 
+    else:
+        if direction not in ("->","<-"):
+            raise ValueError(f"Invalid direction '{direction}'")
+    
+    if out is None:
+        out = np.empty_like(S)
+    
+    tp = asmat(out,"t+")
+    tm = asmat(out,"t-")
+    rp = asmat(out,"r+")
+    rm = asmat(out,"r-")    
+
+    if direction == "->":
+        tp[...] = asmat(S,"t+")
+        inv(asmat(S,"t-"), out = tm)
+        dotmm(asmat(S,"r-"),tm, out = rm)
+        rp[...] = 0
+    else:
+        tm[...] = asmat(S,"t-")
+        inv(asmat(S,"t+"), out = tp)
+        dotmm(asmat(S,"r+"),tp, out = rp)
+        rm[...] = 0
+    return out
+    
+def reflection_matrix(S, direction = None, out = None):
+    if direction is None: 
+        direction = get_tmm_direction() 
+    else:
+        if direction not in ("->","<-"):
+            raise ValueError(f"Invalid direction '{direction}'")
+            
+    if out is None:
+        out = np.empty_like(S)
+        
+    tp = asmat(out,"t+")
+    tm = asmat(out,"t-")
+    rp = asmat(out,"r+")
+    rm = asmat(out,"r-") 
+
+    if direction == "->":
+        rp[...] = asmat(S,"r+")
+        rm[...] = 0
+        tp[...] = 0
+        tm[...] = 0
+        
+        out[...,0,0] += 1
+        out[...,1,1] = 1
+        out[...,2,2] += 1
+        out[...,3,3] = 1
+    else:
+        rm[...] = asmat(S,"r-")
+        rp[...] = 0
+        tp[...] = 0
+        tm[...] = 0
+        
+        out[...,0,0] += 1
+        out[...,1,1] = 1
+        out[...,2,2] += 1
+        out[...,3,3] = 1
+       
+    return out  
+
+def output_matrix(M = None, Fi = None, Ff = None, out = None):
+    """
+    
+    Parameters
+    ----------
+    M : (...,4,4) array, optional
+        Characteristic matrix.
+    Fi : (...,4,4) array
+        Input field matrix array.
+    Ff : (...,4,4) array
+        Output field matrix array.
+    Fi_i : (...,4,4) array, optional
+        Inverse of the input field matrix array.
+    Ff_i : (...,4,4) array, optional
+        Inverse of the output field matrix array.    
+    out : ndarray, optional
+        Output array where results are written.
+              
+    Returns
+    -------
+    out : (...,4,4) ndarray
+        System matrix
+    """
+    
+    direction = get_tmm_direction() 
+
+    if direction == "->":
+        #matrices roles are reversed
+        Fi_i = inv(asmmat(Fi))
+        Ff_i = None
+    else:
+        Ff_i = inv(asmmat(Ff))
+        Fi_i = None
+        
+    A  = system_matrix(M,Fi,Ff,Fi_i = Fi_i, Ff_i = Ff_i)
+    S = scattering_matrix(A, out = A)
+    t = transmission_matrix(S, direction, out = S)
+    if direction == "->":
+        dotmm(t,Fi_i, out = t)
+        return dotmm(Ff,t, out = out)
+    else:
+        dotmm(t,Ff_i, out = t)
+        return dotmm(Fi,t, out = out)  
+
+def input_matrix(M = None, Fi = None, Ff = None, out = None):
+    direction = get_tmm_direction() 
+
+    if direction == "->":
+        #matrices roles are reversed
+        Fi_i = inv(asmmat(Fi))
+        Ff_i = None
+    else:
+        Ff_i = inv(asmmat(Ff))
+        Fi_i = None
+        
+    A  = system_matrix(M,Fi,Ff,Fi_i = Fi_i, Ff_i = Ff_i)
+    S = scattering_matrix(A, out = A)
+    r = reflection_matrix(S, direction, out = S)
+    if direction == "->":
+        dotmm(r,Fi_i, out = r)
+        return dotmm(Fi,r, out = out)
+    else:
+        dotmm(r,Ff_i, out = r)
+        return dotmm(Ff,r, out = out)  
+    
     
      
-    m44 = mu[0] #mu11
-    m55 = mu[1] #mu22
-    m66 = mu[2] #mu33
-    m45 = mu[3] #mu12
-    m54 = mu[3] #mu is symmetric
-    m46 = mu[4] #mu13
-    m64 = mu[4] #mu is symmetric
-    m56 = mu[5] #mu23
-    m65 = mu[5] #mu is symmetric
-    
-    m41 = 0
-    m51 = 0
-    m61 = 0
-    m42 = 0
-    m52 = 0
-    m62 = 0    
-    m43 = 0
-    m53 = 0
-    m63 = 0  
+# low level implementations and worker functions for the auxiliary matrix
+#------------------------------------------------------------------------
 
-    m14 = 0
-    m15 = 0
-    m16 = 0
-    m24 = 0
-    m25 = 0
-    m26 = 0    
-    m34 = 0
-    m35 = 0
-    m36 = 0  
-    
-    _auxiliary_matrix_m(beta,
-                            m11,m12,m13,m14,m15,m16,
-                            m21,m22,m23,m24,m25,m26,
-                            m31,m32,m33,m34,m35,m36,
-                            m41,m42,m43,m44,m45,m46,      
-                            m51,m52,m53,m54,m55,m56, 
-                            m61,m62,m63,m64,m65,m66, 
-                            Lm)
-    
-@nb.njit([(NFDTYPE,NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:])])                                                                
-def _auxiliary_matrix_general(beta,eps, mu, rho, rhop, Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4 for optically active systems
-
-    See [Berreman] for details.
-    """
-    m11 = eps[0,0]
-    m22 = eps[1,1]
-    m33 = eps[2,2] 
-    m12 = eps[0,1]
-    m21 = eps[1,0] 
-    m13 = eps[0,2] 
-    m31 = eps[2,0] 
-    m23 = eps[1,2] 
-    m32 = eps[2,1] 
-    
-    m44 = mu[0,0]
-    m55 = mu[1,1]
-    m66 = mu[2,2]
-    m45 = mu[0,1]
-    m54 = mu[1,0]
-    m46 = mu[0,2]
-    m64 = mu[2,0]
-    m56 = mu[1,2]
-    m65 = mu[2,1]
-    
-    m41 = rho[0,0]
-    m51 = rho[1,0]
-    m61 = rho[2,0]
-    m42 = rho[0,1]
-    m52 = rho[1,1]
-    m62 = rho[2,1]    
-    m43 = rho[0,2]
-    m53 = rho[1,2]
-    m63 = rho[2,2]  
-
-    m14 = rhop[0,0]
-    m15 = rhop[0,1]
-    m16 = rhop[0,2]
-    m24 = rhop[1,0]
-    m25 = rhop[1,1]
-    m26 = rhop[1,2]    
-    m34 = rhop[2,0]
-    m35 = rhop[2,1]
-    m36 = rhop[2,2]  
-    
-    _auxiliary_matrix_m(beta,
-                            m11,m12,m13,m14,m15,m16,
-                            m21,m22,m23,m24,m25,m26,
-                            m31,m32,m33,m34,m35,m36,
-                            m41,m42,m43,m44,m45,m46,      
-                            m51,m52,m53,m54,m55,m56, 
-                            m61,m62,m63,m64,m65,m66, 
-                            Lm)
-    
-@nb.guvectorize([(NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(),(k),(n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                               
-def _auxiliary_matrix_eps_vec(beta,eps,dummy,Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4."""
-    assert len(eps) == 6
-    _auxiliary_matrix_eps(beta[0],eps,Lm)
-    
-@nb.guvectorize([(NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(),(k),(k),(n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                               
-def _auxiliary_matrix_eps_mu_vec(beta,eps,mu,dummy,Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4."""
-    assert len(eps) == 6
-    _auxiliary_matrix_eps_mu(beta[0],eps,mu,Lm)
-    
-@nb.guvectorize([(NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(),(k,k),(k,k),(k,k),(k,k),(n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                               
-def _auxiliary_matrix_general_vec(beta,eps,mu,rho,rhop,dummy,Lm):
-    """Computes all elements of the auxiliary matrix of shape 4x4."""
-    assert len(eps) == 4
-    _auxiliary_matrix_general(beta[0],eps,mu,rho,rhop,Lm)
-    
-def auxiliary_matrix(beta = None, epsilon = None, mu = None, out = None):
-    """Computes auxiliary matrix in refraction plane"""
-    beta, phi = _default_beta_phi(beta,None)
-    epsilon = _default_epsilon(epsilon)
-    
-    if mu is None:
-        # simplified (non-magnetic) system
-        return _auxiliary_matrix_eps_vec(beta,epsilon,_dummy_array,out)
-    else:
-        mu = _default_epsilon(mu)
-        return _auxiliary_matrix_eps_mu_vec(beta,epsilon,mu,_dummy_array,out)
-  
 # @nb.njit([(NFDTYPE,NCDTYPE,NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 # def _f_iso(beta,eps,F):
 #     """computes eigenvalue alpha and eigenvector field matrix of isotropic material"""
@@ -385,15 +1311,14 @@ def auxiliary_matrix(beta = None, epsilon = None, mu = None, out = None):
         
 #         F[...]=0.
 
-#set to 0.5 or 1.        
-POYNTING_NORM = 0.5
+
         
 @nb.njit([(NFDTYPE,NCDTYPE,NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _f_iso(beta,eps,F):
-    """computes eigenvalue alpha and eigenvector field matrix of isotropic material"""
+    """computes eigenvector field matrix F of isotropic material"""
     #n = eps0[0]**0.5
     aout = sqrt(eps-beta**2)
-    if aout != 0.:
+    if np.real(aout) != 0.:
         gpout = eps/aout
         gsout = -aout
         pfact = 1/np.sqrt(POYNTING_NORM*np.abs(np.real(gpout)))
@@ -414,42 +1339,37 @@ def _f_iso(beta,eps,F):
         F[3,1] = 0.
         F[3,2] = sfact * gsout 
         F[3,3] = -sfact * gsout 
-    else:
-        
+    else:     
         F[...]=0.
-
-@nb.njit([(NFDTYPE,NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _alphaf_iso(beta,eps0,alpha,F):
-    """computes eigenvalue alpha and eigenvector field matrix of isotropic material"""
+        
+@nb.njit([(NFDTYPE,NCDTYPE,NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _fi_iso(beta,eps,F):
+    """computes inverse of the eigenvector field matrix F of isotropic material"""
     #n = eps0[0]**0.5
-    aout = sqrt(eps0[0]-beta**2)
-    if aout != 0.:
-        gpout = eps0[0]/aout
+    aout = sqrt(eps-beta**2)
+    if np.real(aout) != 0.:
+        gpout = eps/aout
         gsout = -aout
-        alpha[0] = aout
-        alpha[1] = -aout
-        alpha[2] = aout
-        alpha[3] = -aout 
-        F[0,0] = 0.5 
-        F[0,1] = 0.5
+        pfact = 1/np.sqrt(POYNTING_NORM*np.abs(np.real(gpout)))
+        sfact = 1/np.sqrt(POYNTING_NORM*np.abs(np.real(gsout)))
+        F[0,0] = pfact
+        F[0,1] = -pfact
         F[0,2] = 0.
         F[0,3] = 0.
-        F[1,0] = 0.5 * gpout 
-        F[1,1] = -0.5 * gpout 
+        F[1,0] = pfact * gpout 
+        F[1,1] = pfact * gpout 
         F[1,2] = 0.
-        F[1,3] = 0.
         F[2,0] = 0.
         F[2,1] = 0.
-        F[2,2] = 0.5 
-        F[2,3] = 0.5
+        F[2,2] = sfact 
+        F[2,3] = sfact
         F[3,0] = 0.
         F[3,1] = 0.
-        F[3,2] = 0.5 * gsout 
-        F[3,3] = -0.5 * gsout 
-    else:
-        
+        F[3,2] = sfact * gsout 
+        F[3,3] = -sfact * gsout 
+    else:     
         F[...]=0.
-        alpha[...] = 0.
+        
 
 @nb.njit([NFDTYPE(NCDTYPE[:])], cache = NUMBA_CACHE)
 def _poynting(field):
@@ -458,140 +1378,12 @@ def _poynting(field):
     tmp2 = (field[2].real * field[3].real + field[2].imag * field[3].imag)
     return (tmp1-tmp2)*POYNTING_NORM    
 
-@nb.njit([(NFDTYPE,NCDTYPE[:],NFDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _alphaf_uniaxial(beta,eps0,R,alpha,F): 
-    """computes eigenvalue alpha and eigenvector field matrix of uniaxial material"""
-    #uniaxial case
-    ct = R[2,2]
-    st = -R[2,0] 
-    st2 = st * st
-    ct2 = ct * ct
-    
-    sf = -R[0,1]
-    cf = R[1,1]
-
-    eps11 = eps0[0]
-
-    
-    delta = eps0[2] -  eps11
-    if beta == 0. : #same as calculation for beta !=0, except faster... no multiplying with zeros
-        ev02 =  eps11 
-        evs = sqrt(ev02)
-        u = eps11 + delta * ct2
-        w = eps11 * (ev02 + delta)
-        sq = sqrt(u*w)/u
-        evpp = sq
-        evpm = -sq
-        
-    else: #can also be used for beta=0... just slower
-        ev02 =  eps11 - beta * beta
-        evs = sqrt(ev02)
-        
-        u = eps11 + delta * ct2
-        gama = beta * cf
-        v = gama * delta * 2 * st * ct
-        w = gama * gama * (delta * st2)- eps11 * (ev02 + delta)
-        
-        sq = sqrt(v*v-4*u*w)/2/u
-        v = v/2/u
-        
-        evpp = -v + sq
-        evpm = -v - sq
-        
-
-    alpha[0] = evpp
-    alpha[1] = evpm
-    alpha[2] = evs
-    alpha[3] = -evs    
-
-
-    if beta == 0.:
-        # we must hanlde the beta = 0 case because in case st = 0, we get invalid
-        # eigenvectors.
-        if st == 0.: 
-            # this is the only combination that yields degenerate case for any
-            # phi angle. Therefore, in order to preserve proper eigenvalue sorting
-            # we must enforce the phi = 0 here, so sf=0 and cf=1 to return the
-            # solution bound to the eigenframe of the material.
-            sf = 0.
-            cf = 1.
-        
-        # compared to beta !=0 case, we do not have dependence on st here.
-        # the eigenvectors are only a function of the phi angle.
-        
-        eps11sf = eps11 * sf
-        evssf = evs*sf
-        evscf = evs*cf
-        eps11cf = eps11*cf
-
-        F[0,2] = -evssf
-        F[1,2] = -eps11sf
-        F[2,2] = evscf
-        F[3,2] = -eps11cf
-        
-        F[0,3] = -evssf
-        F[1,3] = eps11sf 
-        F[2,3] = evscf 
-        F[3,3] = eps11cf
-        
-        F[0,0] = cf
-        F[1,0] = evpp *cf
-        F[2,0] = sf
-        F[3,0] = -evpp *sf 
-        
-        F[0,1] = cf
-        F[1,1] = evpm *cf
-        F[2,1] = sf
-        F[3,1] = -evpm *sf    
-        
-    else:
-        # general case
-        sfst = (R[1,2])
-        cfst = (R[0,2])                   
-                                    
-        ctbeta = ct * beta
-        ctbetaeps11 = ctbeta / eps11
-        eps11sfst = eps11 * sfst
-        evssfst = evs*sfst
-        evscfst = evs*cfst
-        evsctbeta = evs*ctbeta
-        ev02cfst = ev02*cfst
-        ev02cfsteps11 = ev02cfst/eps11
-
-        F[0,2] = evssfst 
-        F[1,2] = eps11sfst
-        F[2,2] = ctbeta - evscfst
-        F[3,2] = ev02cfst - evsctbeta    
-
-        F[0,3] = -evssfst
-        F[1,3] = eps11sfst
-        F[2,3] = evscfst + ctbeta
-        F[3,3] = ev02cfst + evsctbeta
-        
-        F[0,0] = evpp*ctbetaeps11 - ev02cfsteps11
-        F[1,0] = ctbeta - evpp *cfst 
-        F[2,0] = -sfst
-        F[3,0] = evpp *sfst
-        
-        F[0,1] = -evpm*ctbetaeps11 + ev02cfsteps11
-        F[1,1] = evpm *cfst - ctbeta
-        F[2,1] = sfst
-        F[3,1] = -evpm *sfst 
-        
-    #normalize base vectors
-    for j in range(4):
-        tmp = 0.
-        for i in range(4):
-            tmp += F[i,j].real * F[i,j].real + F[i,j].imag * F[i,j].imag
-        
-        tmp = (tmp) ** 0.5
-        
-        #tmp = _poynting(F[:,j])
-        if tmp != 0:
-            F[0,j] = F[0,j]/tmp 
-            F[1,j] = F[1,j]/tmp 
-            F[2,j] = F[2,j]/tmp 
-            F[3,j] = F[3,j]/tmp 
+@nb.njit([NCDTYPE(NCDTYPE[:])], cache = NUMBA_CACHE)
+def _poynting_complex(field):
+    """Computes complex poynting vector from the field vector"""
+    tmp1 = field[0] * np.conj(field[1]) 
+    tmp2 = field[2] * np.conj(field[3])
+    return (tmp1-tmp2)*POYNTING_NORM   
             
 @nb.njit([(NCDTYPE[:,:], NCDTYPE[:,:])])
 def _normalize_mat(fmat, out):
@@ -600,10 +1392,15 @@ def _normalize_mat(fmat, out):
             n = np.abs(_poynting(fmat[1:-1,i]))**0.5
         else:
             n = np.abs(_poynting(fmat[:,i]))**0.5
-        if n == 0.:
-            n = 0.
-        else:
+        try:
             n = 1./n
+        except:
+            n = 0.
+        #if n != 0.:
+        #    n = 1/n
+        #    n = 0.
+        #else:
+        #    n = 1./n
         out[0,i] = fmat[0,i] * n 
         out[1,i] = fmat[1,i] * n
         out[2,i] = fmat[2,i] * n
@@ -612,37 +1409,7 @@ def _normalize_mat(fmat, out):
             out[4,i] = fmat[4,i] * n
             out[5,i] = fmat[5,i] * n    
             
-@nb.njit([(NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE)
-def _copy_sorted(alpha,fmat, out_alpha, out_fmat):
-    """Eigen modes sorting based on the computed poynting vector direction"""
-    i = 0
-    j = 1
 
-    ok = True
-     
-    for k in range(4):
-        p = _poynting(fmat[:,k])
-
-        if p >= 0.:
-            if i >=4:
-                ok = False
-            if ok:
-                out_alpha[i] = alpha[k]
-                out_fmat[:,i] = fmat[:,k]
-            i = i + 2
-        else:
-            if j >=4:
-                ok = False
-            if ok : 
-                out_alpha[j] = alpha[k]
-                out_fmat[:,j] = fmat[:,k]
-            j = j + 2
-    if ok == False:
-        print("Could not sort eigenvectors! Setting the field matrix eigenvectors to zero, and eigenvalue to np.nan!")
-        for i in range(4):
-            #indicate that something went wrong, and that sorting was unsucesful
-            out_alpha[i] = np.nan
-            out_fmat[:,i] = 0
 
 @nb.guvectorize([(NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
                  "(n),(n,n)->(n),(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)            
@@ -651,163 +1418,8 @@ def _copy_sorted_vec(alpha,fmat, out_alpha, out_fmat):
     fmat = fmat.copy()# need to copy for inplace conversion
     _copy_sorted(alpha,fmat, out_alpha, out_fmat)
                     
-@nb.guvectorize([(NUDTYPE[:],NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(),(),(),(m),(l),(k),(n)->(n),(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _alphaf_vec(case,beta,phi,rv,epsv,epsa,dummy,alpha,F):
-    """eigenvalue solver. Depending on the material parameter
-    we choose isotropic, uniaxial  or a biaxial solver.
-    
-    Becaue the auxiliary matrix is written in the rotated frame (in the plane of incidence with phi = 0)
-    We need to rotate the computed vectors using _dotr2m 
-    """
-    CASE = case[0]
-    
-    # auto determine CASE
-    if CASE == 0:
-        if len(epsv) == 6 and (epsv[3] != 0 or epsv[4] != 0 or epsv[5] != 0):
-            # in case we use 6 component tensor, and at least one offdiagonal is not zero
-            # we must treat the sample as a biaxial
-            CASE = 4 # biaxial with off-diag epsilon
-        elif (epsv[0] == epsv[1]):
-            if epsv[1]==epsv[2]:
-                CASE = 1 #isotropic
-            else:
-                CASE = 2 #uniaxial
-        else:
-            CASE = 3 #biaxial with diagonal eps
-            
-    #F is a 4x4 matrix... we can use 3x3 part for Rotation matrix and F[3] for eps  temporary data
-            
-    #isotropic case
-    if CASE == 1:
-        _alphaf_iso(beta[0],epsv,alpha,F)
-        _dotr2m(rv,F,F)
-    #uniaxial
-    elif CASE == 2:
-        R = F.real
-        _calc_rotations_uniaxial(phi[0],epsa,R) #store rotation matrix in Fi.real[0:3,0:3]
-        _alphaf_uniaxial(beta[0],epsv,R,alpha,F)
-        _dotr2m(rv,F,F)
-        
-    else:#biaxial case or 6-component
-        R = F.real 
-        eps = np.empty((6,), epsv.dtype)
-        _calc_rotations(phi[0],epsa,R) #store rotation matrix in Fi.real[0:3,0:3]
-        if CASE == 3:
-            _rotate_diagonal_tensor(R,epsv,eps)
-        else: #CASE 0, we must rotate full 6-component tensor
-            assert len(epsv) >= 6
-            _rotate_tensor(R,epsv,eps)
-        _auxiliary_matrix_eps(beta[0],eps,F) #calculate Lm matrix and put it to F
-        alpha0,F0 = np.linalg.eig(F)
-        _copy_sorted(alpha0,F0,alpha,F)#copy data and sort it
-        _dotr2m(rv,F,F)
-        
-@nb.guvectorize([(NUDTYPE[:],NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(),(),(),(j),(k),(l),(m,n)->(n),(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _alphaf6_vec(case,beta,phi,rv,epsv,epsa,dummy,alpha,F):
-    """eigenvalue solver. Depending on the material parameter
-    we choose isotropic, uniaxial  or a biaxial solver.
-    
-    Becaue the auxiliary matrix is written in the rotated frame (in the plane of incidence with phi = 0)
-    We need to rotate the computed vectors using _dotr2m 
-    """
-    
-    if dummy.shape[0] == 6:
-        FULL_MATRIX = True # output a 6x4 matrix
-    else:
-        FULL_MATRIX = False # output a 4x4 matrix
 
-    CASE = case[0]
-    
-    # auto determine CASE
-    if CASE == 0:
-        if len(epsv) == 6 and (epsv[3] != 0 or epsv[4] != 0 or epsv[5] != 0):
-            # in case we use 6 component tensor, and at least one offdiagonal is not zero
-            # we must treat the sample as a biaxial
-            CASE = 4 # biaxial with off-diag epsilon
-        elif (epsv[0] == epsv[1]):
-            if epsv[1]==epsv[2]:
-                CASE = 1 #isotropic
-            else:
-                CASE = 2 #uniaxial
-        else:
-            CASE = 3 #biaxial with diagonal eps
-            
-    #F is a 6x4 matrix... we can use 3x3 part for Rotation matrix and F[:,3] for eps temporary data      
-    
-    R = F.real[0:3,0:3] #reuse array
-
-    #isotropic case
-    if CASE == 1:
-        if FULL_MATRIX:
-            e0 = 0. #eps_zx/eps_zz
-            e1 = -beta[0]/epsv[2] #beta/eps_zz
-            e2 = 0. #eps_zy/eps_zz
-        _alphaf_iso(beta[0],epsv,alpha,F)
-    #uniaxial
-    elif CASE == 2:
-        _calc_rotations_uniaxial(phi[0],epsa,R) #store rotation matrix in Fi.real[0:3,0:3]
-        if FULL_MATRIX:
-            eps = F[:,3]
-            _rotate_diagonal_tensor(R,epsv,eps)
-            e0 = -eps[4]/eps[2] #eps_zx/eps_zz
-            e1 = -beta[0]/eps[2] #beta/eps_zz
-            e2 = -eps[5]/eps[2] #eps_zy/eps_zz
-        _alphaf_uniaxial(beta[0],epsv,R,alpha,F)
         
-    else:#biaxial case or 6-component
-        _calc_rotations(phi[0],epsa,R) #store rotation matrix in Fi.real[0:3,0:3]
-        if FULL_MATRIX == True:
-            eps = F[:,3] # we can use F matrix
-        else:
-            eps = np.empty((6,), epsv.dtype)
-        
-        if CASE == 3:
-            _rotate_diagonal_tensor(R,epsv,eps)
-        else: #CASE 0, we must rotate full 6-component tensor
-            assert len(epsv) >= 6
-            _rotate_tensor(R,epsv,eps)
-        if FULL_MATRIX:
-            e0 = -eps[4]/eps[2] #eps_zx/eps_zz
-            e1 = -beta[0]/eps[2] #beta/eps_zz
-            e2 = -eps[5]/eps[2] #eps_zy/eps_zz
-        _auxiliary_matrix_eps(beta[0],eps,F) #calculate Lm matrix and put it to F
-        alpha0,F0 = np.linalg.eig(F[0:4])
-        _copy_sorted(alpha0,F0,alpha,F[0:4])#copy data and sort it
-        
-    if FULL_MATRIX:
-        
-        F00 = beta[0]*F[2,0]
-        F01 = beta[0]*F[2,1]
-        F02 = beta[0]*F[2,2]
-        F03 = beta[0]*F[2,3]
-        
-        F50 = e0 * F[0,0] + e1 * F[1,0] + e2 * F[2,0]
-        F51 = e0 * F[0,1] + e1 * F[1,1] + e2 * F[2,1]
-        F52 = e0 * F[0,2] + e1 * F[1,2] + e2 * F[2,2]
-        F53 = e0 * F[0,3] + e1 * F[1,3] + e2 * F[2,3]
-    
-    _dotr2m(rv,F,F)
-    
-    if FULL_MATRIX:
-        #reorder and fill
-        F[5,0] = F50
-        F[5,1] = F51
-        F[5,2] = F52
-        F[5,3] = F53
-        
-        F[4] = F[3]
-        F[3] = F[2]
-        F[2] = F[1]
-        F[1] = F[0]
-            
-        F[0,0] = F00
-        F[0,1] = F01
-        F[0,2] = F02
-        F[0,3] = F03
-        
-    #_normalize_mat(F,F)
 
 @nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
                  "(),(),(l),(),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
@@ -815,7 +1427,7 @@ def _b_vec(beta,phi,rv,eps,dummy,F):
     if dummy.shape[0] == 6:
         FULL_MATRIX = True # output a 6x4 matrix
     else:
-        FULL_MATRIX = False # output a 4x4 matrix
+        FULL_MATRIX = False 
 
     _f_iso(beta[0],eps[0],F)
     
@@ -824,7 +1436,8 @@ def _b_vec(beta,phi,rv,eps,dummy,F):
         e1 = -beta[0]/eps[0] #beta/eps_zz
         e2 = 0. #eps_zy/eps_zz
     
-    _dotmr2(F,rv,F)
+    # performs F = F@R^T
+    _dotjr2(F,rv,F)
 
     if FULL_MATRIX:
         
@@ -832,12 +1445,12 @@ def _b_vec(beta,phi,rv,eps,dummy,F):
         F01 = beta[0]*F[2,1]
         F02 = beta[0]*F[2,2]
         F03 = beta[0]*F[2,3]
-        
         F50 = e0 * F[0,0] + e1 * F[1,0] + e2 * F[2,0]
         F51 = e0 * F[0,1] + e1 * F[1,1] + e2 * F[2,1]
         F52 = e0 * F[0,2] + e1 * F[1,2] + e2 * F[2,2]
         F53 = e0 * F[0,3] + e1 * F[1,3] + e2 * F[2,3]
     
+    # performs F = R'@F
     _dotr2m(rv,F,F)
     
     if FULL_MATRIX:
@@ -855,9 +1468,9 @@ def _b_vec(beta,phi,rv,eps,dummy,F):
         F[0,0] = F00
         F[0,1] = F01
         F[0,2] = F02
-        F[0,3] = F03    
-    
-    
+        F[0,3] = F03  
+        
+            
 @nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
                  "(),(),(m),(),(m,n)->(n,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _f_iso_vec(beta,phi,rv,eps,dummy,F):
@@ -897,7 +1510,7 @@ def _alphafhe_vec(case,beta,phi,rv,epsv,epsa,dummy,alpha,F,HE):
         e0 = 0. #eps_zx/eps_zz
         e1 = -beta[0]/epsv[2] #beta/eps_zz
         e2 = 0. #eps_zy/eps_zz
-        _alphaf_iso(beta[0],epsv,alpha,F)
+        #_alphaf_iso(beta[0],epsv,alpha,F)
     #uniaxial
     elif CASE == 2:
         eps = np.empty((6,),epsv.dtype)
@@ -996,12 +1609,18 @@ _dummy_array = np.empty((4,),CDTYPE)
 _dummy_array4 = _dummy_array
 _dummy_array6 = np.empty((6,),CDTYPE)
 _dummy_array64 = np.empty((6,4),CDTYPE)
+_dummy_array62 = np.empty((6,2),CDTYPE)
 _dummy_array44 = np.empty((4,4),CDTYPE)
+_dummy_array42 = np.empty((4,4),CDTYPE)
 _dummy_array24 = np.empty((2,4),CDTYPE)
+_dummy_array22 = np.empty((2,2),CDTYPE)
+
 #_dummy_array2 = np.empty((9,),CDTYPE)
 _dummy_EH = np.empty((2,),CDTYPE)
 
     
+_alphaf_vec = _epsilon_eigensystem_vec
+
 def _alphaf(beta,phi,epsv,epsa,out = None):
     rv = rotation_vector2(phi) 
     return _alphaf_vec(beta,phi,rv,epsv,epsa,_dummy_array, out = out)
@@ -1011,6 +1630,22 @@ def _default_beta_phi(beta, phi):
     beta = np.asarray(beta, FDTYPE) if beta is not None else np.asarray(0., FDTYPE)
     phi = np.asarray(phi, FDTYPE) if phi is not None else np.asarray(0., FDTYPE)
     return beta, phi
+
+def _default_epsilon_angles(epsv, epsa):
+    """Checks the validity of epsv, epsa arguments and sets default values if needed"""
+    epsv = np.asarray(epsv, CDTYPE) if epsv is not None else np.asarray((1.,1.,1.,0,0,0), CDTYPE)
+    epsa = np.asarray(epsa, FDTYPE) if epsa is not None else np.asarray((0.,0.,0.), FDTYPE)
+    assert epsv.shape[-1] >= 3
+    assert epsa.shape[-1] >= 3
+    return epsv, epsa
+
+
+def _default_angles(angles):
+    """Checks the validity of epsv, epsa arguments and sets default values if needed"""
+    angles = np.asarray(angles, FDTYPE) if angles is not None else np.asarray((0.,0.,0.), FDTYPE)
+    assert angles.shape[-1] >= 3
+    return angles
+
 
 def _default_epsv_epsa(epsv, epsa):
     """Checks the validity of epsv, epsa arguments and sets default values if needed"""
@@ -1043,123 +1678,88 @@ def _as_field_vec(fvec):
 
 FORCEPSV = {'factor' : 1} 
 
-def eig(m, normalize = False):
+
+def _eig(m, normalize = False):
     """same as np.linalg.eig. For 4x4 matrix it also performs pynting vector 
     eigenvector sorting. Optionally, normalizes the vectors to unit intensity"""
     alpha,F = np.linalg.eig(m)
-    if F.shape[-1] == 4:
+    if F.shape[-2] == 4:
         alpha,F = _copy_sorted_vec(alpha,F,out = (alpha,F))
         if normalize == True:
             F = normalize_f(F,out = F)
         return alpha, F
     else:
         return alpha, F
+    
+    
 
-def field_eig(epsilon = None, angles = None, beta = None, phi = None, normalize = True, out = None):
-    """Computes alpha and field arrays (eigen values and eigen vectors arrays).
+
+# def field6_eig(epsilon = None, angles = None, beta = None, phi = None,  normalize = True, flavor = "m", out = None):
+#     """Computes alpha and field arrays (eigen values and eigen vectors arrays).
     
-    Broadcasting rules apply.
+#     Broadcasting rules apply.
     
-    Parameters
-    ----------
-    beta : float, optional
-        The beta parameter of the field (defaults to 0.)
-    phi : float, optional
-        The phi parameter of the field (defaults to 0.)
-    epsilon : (...,3) array or (..., 6) array, optional
-        Dielectric tensor eigenvalues array (defaults to unity), or full dielectric
-        tensor array (diagonal and off-diagonal values)
-    angles : (...,3) array, optional
-        Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)) for 
-        rotation of the epsilon tensor to laboratory frame.
-    out : (ndarray,ndarray), optional
-        Output arrays.
+#     Parameters
+#     ----------
+#     beta : float, optional
+#         The beta parameter of the field (defaults to 0.)
+#     phi : float, optional
+#         The phi parameter of the field (defaults to 0.)
+#     epsilon : (...,3) array or (..., 6) array, optional
+#         Dielectric tensor eigenvalues array (defaults to unity), or full dielectric
+#         tensor array (diagonal and off-diagonal values)
+#     angles : (...,3) array, optional
+#         Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)) for 
+#         rotation of the epsilon tensor to laboratory frame.
+#     out : (ndarray,ndarray), optional
+#         Output arrays.
        
-    Returns
-    -------
-    alpha, fieldmat: (ndarray, ndarray)
-        Eigen values and eigen vectors arrays. 
-    """
+#     Returns
+#     -------
+#     alpha, fieldmat: (ndarray, ndarray)
+#         Eigen values and eigen vectors arrays. 
+#     """
     
-    beta, phi = _default_beta_phi(beta,phi)
-    epsv, epsa = _default_epsv_epsa(epsilon, angles)
-    rv = rotation_vector2(phi)
-    case = AVAILABLE_FIELD_EIG_METHODS[FIELD_EIG_METHOD]
-    if out is None:
-        out = _alphaf_vec(case,beta,phi,rv,epsv,epsa,_dummy_array)
-    else:
-        out = _alphaf_vec(case,beta,phi,rv,epsv,epsa,_dummy_array, out = out)
+#     beta, phi = _default_beta_phi(beta,phi)
+#     epsv, epsa = _default_epsv_epsa(epsilon, angles)
+#     rv = rotation_vector2(phi)
+#     case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[FIELD_EIGENSYSTEM_METHOD]
+#     flavor = str(flavor)
+#     if flavor not in ("m","f"):
+#         if out is not None:
+#             raise ValueError(f"The 'out' argument is not supported for flavor {flavor}")
+    
+#     if flavor.startswith("m"):
+#         if out is not None:
+#             out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array44, out = out)
+#         else:
+#             out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array44)
+#     else:
+#         if out is not None:
+#             out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array64, out = out)
+#         else:
+#             out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array64)
+#         if flavor.startswith("z"):
+#             # takes first and last row
+#             out = out[0],out[0][...,0::5,:]
         
-    # if out is None:
-    #     out = _alphaf_vec(beta,phi,rv,epsv,epsa,_dummy_array)
-    # else:
-    #     1/0
-    #     out = _alphaf_vec(beta,phi,rv,epsv,epsa,_dummy_array, out = out)
-        
-    # # if FORCEPSV['factor'] != 1:
-    # #     epsveff = (epsv[...,0] + epsv[...,1] + epsv[...,2])/3
-    # #     delta = (epsv[...,0] - epsveff) * FORCEPSV['factor']
-        
-    # #     epsv = epsv.copy()
-    # #     epsv[...,0] = epsveff + delta
-    # #     epsv[...,1] = epsveff + delta
-    # #     epsv[...,2] = epsveff - 2*delta
-                   
-
-        
-    #     _, f =_alphaf_vec(beta,phi,rv,epsv,epsa,_dummy_array)
-    #     out = out[0], f
-    if normalize:
-        normalize_f(out[1],out[1])
-    return out
-
-def field6_eig(epsilon = None, angles = None, beta = None, phi = None,  normalize = True, field = "m", out = None):
-    """Computes alpha and field arrays (eigen values and eigen vectors arrays).
+#     if flavor in ("m+","f+","z+"):
+#         out = out[0],out[1][...,:,::2]
+#     elif flavor == ("m-","f-","z-"):
+#         out = out[0],out[1][...,:,1::2] 
+#     elif flavor not in ("m","f","z"):
+#         raise ValueError(f"Unknown matrix flavor: {flavor}")
     
-    Broadcasting rules apply.
-    
-    Parameters
-    ----------
-    beta : float, optional
-        The beta parameter of the field (defaults to 0.)
-    phi : float, optional
-        The phi parameter of the field (defaults to 0.)
-    epsilon : (...,3) array or (..., 6) array, optional
-        Dielectric tensor eigenvalues array (defaults to unity), or full dielectric
-        tensor array (diagonal and off-diagonal values)
-    angles : (...,3) array, optional
-        Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)) for 
-        rotation of the epsilon tensor to laboratory frame.
-    out : (ndarray,ndarray), optional
-        Output arrays.
-       
-    Returns
-    -------
-    alpha, fieldmat: (ndarray, ndarray)
-        Eigen values and eigen vectors arrays. 
-    """
-    
-    beta, phi = _default_beta_phi(beta,phi)
-    epsv, epsa = _default_epsv_epsa(epsilon, angles)
-    rv = rotation_vector2(phi)
-    case = AVAILABLE_FIELD_EIG_METHODS[FIELD_EIG_METHOD]
-    
-
-    if out is None:
-        out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array64)
-    else:
-        out = _alphaf6_vec(case,beta,phi,rv,epsv,epsa,_dummy_array64, out = out)
-
-    if normalize:
-        normalize_f(out[1],out[1])
-    return out
+#     if normalize:
+#         normalize_f(out[1],out[1])
+#     return out
 
 def he_eig(epsilon = None, angles = None, beta = None, phi = None,  normalize = False,  out = None):
-    """Same as field_eig, but returns also a result of hzez_mat"""
+    """Same as field_eigensystem, but returns also a result of hzez_mat"""
     beta, phi = _default_beta_phi(beta,phi)
     epsv, epsa = _default_epsv_epsa(epsilon, angles)
     rv = rotation_vector2(phi)  
-    case = AVAILABLE_FIELD_EIG_METHODS[FIELD_EIG_METHOD]
+    case = AVAILABLE_FIELD_EIGENSYSTEM_METHODS[FIELD_EIGENSYSTEM_METHOD]
     if out is None:
         out = _alphafhe_vec(case, beta,phi,rv,epsv,epsa,_dummy_array24)
     else:
@@ -1169,56 +1769,56 @@ def he_eig(epsilon = None, angles = None, beta = None, phi = None,  normalize = 
         normalize_f(out[1],out[1])
     return out
 
-def field_eigi(epsilon = None, angles = None, beta=None, phi=None, normalize = False, out = None):
-    """Computes alpha and field arrays (eigen values and eigen vectors arrays)
-    and inverse of the field array. See also :func:`field_eig` 
+# def field_eigensystemi(epsilon = None, angles = None, beta=None, phi=None, normalize = False, out = None):
+#     """Computes alpha and field arrays (eigen values and eigen vectors arrays)
+#     and inverse of the field array. See also :func:`field_eigensystem` 
     
-    Broadcasting rules apply.
+#     Broadcasting rules apply.
     
-    Parameters
-    ----------
-    beta : float, optional
-        The beta parameter of the field (defaults to 0.)
-    phi : float, optional
-        The phi parameter of the field (defaults to 0.)
-    epsilon : (...,3) array or (..., 6) array, optional
-        Dielectric tensor eigenvalues array (defaults to unity), or full dielectric
-        tensor array (diagonal and off-diagonal values)
-    angles : (...,3) array, optional
-        Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)).
-    out : (ndarray,ndarray,ndarray), optional
-        Output arrays.
+#     Parameters
+#     ----------
+#     beta : float, optional
+#         The beta parameter of the field (defaults to 0.)
+#     phi : float, optional
+#         The phi parameter of the field (defaults to 0.)
+#     epsilon : (...,3) array or (..., 6) array, optional
+#         Dielectric tensor eigenvalues array (defaults to unity), or full dielectric
+#         tensor array (diagonal and off-diagonal values)
+#     angles : (...,3) array, optional
+#         Euler rotation angles (psi, theta, phi) (defaults to (0.,0.,0.)).
+#     out : (ndarray,ndarray,ndarray), optional
+#         Output arrays.
        
-    Returns
-    -------
-    alpha, field, ifield  : (ndarray, ndarray, ndarray)
-        Eigen values and eigen vectors arrays and its inverse
+#     Returns
+#     -------
+#     alpha, field, ifield  : (ndarray, ndarray, ndarray)
+#         Eigen values and eigen vectors arrays and its inverse
      
-    Examples    
-    --------
+#     Examples    
+#     --------
     
-    This is equivalent to
+#     This is equivalent to
     
-    >>> alpha,field = alphaf(0,0, [2,2,2], [0.,0.,0.])
-    >>> ifield = inv(field)
-    """
-    if out is not None:
-        a,f,fi = out
-        field_eig(epsilon,angles,beta, phi, out = (a,f), normalize = normalize)
-        inv(f,fi)
-    else:
-        a,f = field_eig(epsilon,angles, beta, phi, normalize = normalize)
-        fi = inv(f)
-    return a,f,fi
+#     >>> alpha,field = alphaf(0,0, [2,2,2], [0.,0.,0.])
+#     >>> ifield = inv(field)
+#     """
+#     if out is not None:
+#         a,f,fi = out
+#         field_eigensystem(epsilon,angles,beta, phi, out = (a,f), normalize = normalize)
+#         inv(f,fi)
+#     else:
+#         a,f = field_eigensystem(epsilon,angles, beta, phi, normalize = normalize)
+#         fi = inv(f)
+#     return a,f,fi
 
-# for backward compatibility
-def alphaf(beta = None, phi = None, epsv = None, epsa = None, out = None):
-    deprecation("Deprecated, use field_eig instead.")
-    return field_eig(epsv,epsa,beta,phi, out = out)
+# # for backward compatibility
+# def alphaf(beta = None, phi = None, epsv = None, epsa = None, out = None):
+#     deprecation("Deprecated, use field_eigensystem instead.")
+#     return field_eigensystem(epsv,epsa,beta,phi, out = out)
 
-def alphaffi(beta = None, phi = None, epsv = None, epsa = None, out = None):
-    deprecation("Deprecated, use field_eig instead.")
-    return field_eigi(epsv,epsa,beta,phi, out = out)
+# def alphaffi(beta = None, phi = None, epsv = None, epsa = None, out = None):
+#     deprecation("Deprecated, use field_eigensystem instead.")
+#     return field_eigensystemi(epsv,epsa,beta,phi, out = out)
 
 def field_mat(epsilon = None, angles = None, beta = None, phi = None, normalize = True, **kwargs):
     """Computes field arrays ( eigen vectors arrays).
@@ -1242,8 +1842,9 @@ def field_mat(epsilon = None, angles = None, beta = None, phi = None, normalize 
     F : ndarray
         Eigen vectors arrays. 
     """
-    alpha, f = field_eig(epsilon,angles,beta, phi, normalize = normalize)
+    alpha, f = field_eigensystem(epsilon,angles,beta, phi, normalize = normalize)
     return f
+
 
 def field_iso_mat(eps = None, beta = None, phi = None, out = None):
     beta, phi = _default_beta_phi(beta,phi)
@@ -1252,8 +1853,8 @@ def field_iso_mat(eps = None, beta = None, phi = None, out = None):
     out = _f_iso_vec(beta,phi,rv,eps,_dummy_array24, out = out)
     return out    
 
-def beam_mat(eps = None,beta = None,phi = None, field = "m",out = None):
-    """Computes the beam matrix.
+def beam_mat(eps = None, beta = None, phi = None, flavor = "m", out = None):
+    """Computes the beam matrix B.
     
     Broadcasting rules apply.
     
@@ -1265,6 +1866,11 @@ def beam_mat(eps = None,beta = None,phi = None, field = "m",out = None):
         The beta parameter of the field (defaults to 0.)
     phi : float, optional
         The phi parameter of the field (defaults to 0.)
+    flavor : str, optional
+        Specifies ouptut space flavor. Can be one of 'm','m+','m-','f','f+','f-',
+        'z','z+','z-'. (defaults to 'm')
+    out : ndarray, optional
+        The ouptut array. Can only be specified for 'm' and 'f' flavors.
 
     Returns
     -------
@@ -1274,11 +1880,31 @@ def beam_mat(eps = None,beta = None,phi = None, field = "m",out = None):
     beta, phi = _default_beta_phi(beta,phi)
     eps = _default_eps_iso(eps)
     rv = rotation_vector2(phi) 
+    flavor = str(flavor)
+    if flavor not in ("m","f"):
+        if out is not None:
+            raise ValueError(f"The 'out' argument is not supported for flavor {flavor}")
     
-    if field == "m":
+    if flavor == "m":
         out = _b_vec(beta,phi,rv,eps,_dummy_array44, out = out)
-    elif field == "f": 
+    elif flavor == "f": 
         out = _b_vec(beta,phi,rv,eps,_dummy_array64, out = out)
+    elif flavor == "m+":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array44)[...,:,::2]
+    elif flavor == "m-":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array44)[...,:,1::2] 
+    elif flavor == "f+":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array64)[...,:,::2]
+    elif flavor == "f-":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array64)[...,:,1::2] 
+    elif flavor == "z+":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array64)[...,::5,::2]
+    elif flavor == "z-":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array64)[...,::5,1::2]  
+    elif flavor == "z":
+        out = _b_vec(beta,phi,rv,eps,_dummy_array64)[...,::5,:]          
+    else:
+        raise ValueError(f"Unknown matrix flavor: {flavor}")
     return out
 
 def refraction_mat(eps = None,beta = None,phi = None, invert = False, out = None):
@@ -1330,7 +1956,7 @@ def alphaE(beta = None,phi = None,epsv = None,epsa = None, mode = +1, normalize_
     
     """
     mode = _mode_to_int(mode)
-    alpha,f = field_eig(epsv,epsa, beta, phi)
+    alpha,f = field_eigensystem(epsv,epsa, beta, phi)
     if normalize_fmat == True:
         normalize_f(f,f)
     e = E_mat(f,mode = mode, copy = False)
@@ -1596,8 +2222,9 @@ def fmat2poynting(fmat, out = None):
 
 
 @nb.guvectorize([(NCDTYPE[:,:], NCDTYPE[:,:])],
-                    "(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)       
-def normalize_mat(fmat, out):
+                    "(m,n)->(m,n)", #target = NUMBA_TARGET, 
+                    cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)       
+def normalize_field_matrix(fmat, out):
     """Normalizes columns of field matrix so that fmat2poytning of the resulted
     matrix returns ones
     
@@ -1611,7 +2238,7 @@ def normalize_mat(fmat, out):
     assert fmat.shape[0] in (6,4) and fmat.shape[1] == 4 
     _normalize_mat(fmat, out)
 
-normalize_f = normalize_mat
+normalize_f = normalize_field_matrix
 
 def intensity(fvec,out = None):
     """Calculates absolute value of the z-component of the poynting vector
@@ -2081,7 +2708,7 @@ def f_iso(beta = 0., phi = 0., n = 1.):
     """
     epsv = refind2eps([n]*3)
     epsa = np.zeros(shape = (3,),dtype= FDTYPE)
-    alpha, f = field_eig(epsv,epsa, beta, phi)    
+    alpha, f = field_eigensystem(epsv,epsa, beta, phi)    
     return f
 
 def ffi_iso(beta=0.,phi = 0., n=1):
@@ -2102,7 +2729,7 @@ def ffi_iso(beta=0.,phi = 0., n=1):
     """
     epsv = refind2eps([n]*3)
     epsa = np.zeros(shape = (3,),dtype= FDTYPE)
-    alpha, f, fi = field_eigi(epsv,epsa, beta,phi)    
+    alpha, f, fi = field_eigensystemi(epsv,epsa, beta,phi)    
     return f,fi
 
     
@@ -2158,15 +2785,15 @@ class TransferMatrix1D():
         self.clear_eig()
         self.clear_transfer_matrix()
        
-    def compute_field_eig(self, out = None):
+    def compute_field_eigensystem(self, out = None):
         """Computes eigen field matrices"""
-        out = field_eig(self.epsilon,self.angles, self.beta, self.phi, out = out)
+        out = field_eigensystem(self.epsilon,self.angles, self.beta, self.phi, out = out)
         self._alpha_matrix, self._field_matrix  = out
         return out
     
-    def compute_field_eigi(self, out = None):
+    def compute_field_eigensystemi(self, out = None):
         """Computes eigen field matrices and inverse of the field matrix"""
-        out = field_eigi(self.epsilon,self.angles, self.beta, self.phi, out = out)
+        out = field_eigensystemi(self.epsilon,self.angles, self.beta, self.phi, out = out)
         self._alpha_matrix, self._field_matrix, self._ifield_matrix = out
         return out
     
@@ -2206,14 +2833,14 @@ class TransferMatrix1D():
         
     def get_field_matrix(self, copy = False):      
         if self._field_matrix is None:
-            self.compute_field_eig()
+            self.compute_field_eigensystem()
         out = self._field_matrix
         return out if copy == False else out.copy()
     
     def get_ifield_matrix(self, copy = False):      
         if self._ifield_matrix is None:
             if self._field_matrix is None:
-                self.compute_field_eigi()
+                self.compute_field_eigensystemi()
         out = self._ifield_matrix
         return out if copy == False else out.copy()            
     
@@ -2280,7 +2907,7 @@ def modal_beam_mat(k, epsilon = None,  mask = None, field = "m", aspect = 1.):
         out = (beam_mat(eps,betas[i],phis[i],field = field) for i in range(len(k)))
         return tuple(out)
 
-def modal_field_eig(k, epsilon = None, angles = None, normalize = True, mask = None):
+def modal_field_eigensystem(k, epsilon = None, angles = None, normalize = True, mask = None):
     k = np.asarray(k)
     epsilon, angles = _default_epsv_epsa(epsilon, angles)
     mask = _default_beam_mask(mask, k)
@@ -2293,9 +2920,9 @@ def modal_field_eig(k, epsilon = None, angles = None, normalize = True, mask = N
     phis = mask2phi(mask,k)
     
     if k.ndim == 0:
-        return field_eig(epsilon,angles, betas, phis, normalize = normalize)
+        return field_eigensystem(epsilon,angles, betas, phis, normalize = normalize)
     else:
-        out = (field_eig(epsilon,angles, betas[i], phis[i], normalize = normalize) for i in range(len(k0)))
+        out = (field_eigensystem(epsilon,angles, betas[i], phis[i], normalize = normalize) for i in range(len(k0)))
         return tuple(out)
 
 def modal_field_mat(k, epsilon = None, angles = None, normalize = True, mask = None):
@@ -2318,7 +2945,7 @@ def modal_field_mat(k, epsilon = None, angles = None, normalize = True, mask = N
     
 def beam_eig(k, epsilon = None, angles = None, normalize = True, mask = None):
     deprecation("Deprecated. Use modal_field_mat instead")
-    return modal_field_eig(k, epsilon, angles, normalize, mask)
+    return modal_field_eigensystem(k, epsilon, angles, normalize, mask)
 
 def modal_transfer_mat(k, d, epsilon = None, angles = None, mask = None, with_hzez = False):
     k = np.asarray(k)
@@ -2420,7 +3047,7 @@ def transfer_mat(kd, epsilon = None, angles = None, beta = None, phi = None, wit
             alpha,fmat,hzez = he_eig(epsilon, angles, beta, phi, out = _out)
         fmati = inv(fmat)
     else:
-        alpha,fmat,fmati = field_eigi(epsilon, angles, beta, phi)
+        alpha,fmat,fmati = field_eigensystemi(epsilon, angles, beta, phi)
 
     #TODO: optimize, store to alpha if possible (broadcastable)
     pmat = phase_mat(alpha,kd, out = alpha)
@@ -2486,7 +3113,7 @@ def layer_mat(kd, epsv = None, epsa = None, beta = 0,phi = 0, cfact = 0.1, metho
         Characteristic matrix of the layer.
     """    
     if method in ("2x2","2x2_1"):
-        alpha,fmat = field_eig(epsv,epsa, beta, phi)
+        alpha,fmat = field_eigensystem(epsv,epsa, beta, phi)
         f = E_mat(fmat, mode = +1, copy = False)
         if fmatin is not None and method == "2x2_1":
             fi = Eti_mat(fmatin, fmat, mode = +1)
@@ -2495,7 +3122,7 @@ def layer_mat(kd, epsv = None, epsa = None, beta = 0,phi = 0, cfact = 0.1, metho
         pmat = phase_mat(alpha[...,::2],kd)
 
     elif method in ("4x4","4x4_1","4x4_2"):
-        alpha,fmat,fi = field_eigi(epsv,epsa, beta, phi)
+        alpha,fmat,fi = field_eigensystemi(epsv,epsa, beta, phi)
         fmat = normalize_f(fmat)
         fi = inv(fmat)
         f = fmat
@@ -2587,19 +3214,7 @@ def stack_mat(kd,epsv,epsa, beta = 0, phi = 0, cfact = 0.01, method = "4x4", out
         print("     Done in {:.2f} seconds!".format(t))  
     return out 
 
-_m1 = np.array([[1.,0,0,0],
-         [0,1,0,0],
-         [0,0,1,0],
-         [0,0,0,1],
-         [0,0,0,0],
-         [0,0,0,0],
-         [0,0,0,0],
-         [0,0,0,0]])
 
-_m0 = np.array([[1.,0,0,0,0,0,0,0],
-               [0,0,0,0,0,1,0,0],
-               [0,0,1,0,0,0,0,0],
-               [0,0,0,0,0,0,0,1]])    
     
 def system_mat(cmat = None,fmatin = None, fmatout = None, fmatini = None, fmatouti = None, transfer = "backward", out = None):
     """Computes a system matrix from a characteristic matrix. 
@@ -3063,28 +3678,28 @@ def reflect(fvecin, rmat, fmatin = None, fmatout = None, fmatini = None, fmatout
     gvecout : (...,4) array, optional
         Specifies the field gain vector at the output side. 
     """
-    b = np.broadcast(fvecin[..., None],rmat[...,0:4,0:4], fmatin, fmatout)
+    b = np.broadcast(asvec(fvecin)[..., None],rmat[...,0:4,0:4], asmmat(fmatin), asmmat(fmatout))
     
-    if fvecin.shape != b.shape[:-1]:
+    if asvec(fvecin).shape != b.shape[:-1]:
         raise ValueError("Input field vector should have shape of {}".format(b.shape[:-1]))
-    if fvecout is not None and fvecout.shape != b.shape[:-1]:
+    if fvecout is not None and asvec(fvecout).shape != b.shape[:-1]:
         raise ValueError("Output field vector should have shape of {}".format(b.shape[:-1]))
     if fmatini is None:
         if fmatin is None:
             fmatin = f_iso()
-        fmatini = inv(fmatin)
+        fmatini = inv(asmmat(fmatin))
     if fmatin is None:
-        fmatin = inv(fmatini)
+        fmatin = inv(asmmat(fmatini))
     if fmatouti is None:
         if fmatout is None:
             fmatout = fmatin
             fmatouti = fmatini
         else:
-            fmatouti = inv(fmatout)
+            fmatouti = inv(asmmat(fmatout))
     if fmatout is None:
-        fmatout = inv(fmatouti)
+        raise ValueError("aa")
         
-    avec = dotmv(fmatini,fvecin)
+    avec = dotmv(fmatini,asvec(fvecin))
     
     
     a = np.zeros(b.shape[:-1], avec.dtype)
@@ -3092,17 +3707,17 @@ def reflect(fvecin, rmat, fmatin = None, fmatout = None, fmatini = None, fmatout
     avec = a.copy()#so that it broadcasts
 
     if gvecin is not None:
-        gvecin = dotmv(fmatini,gvecin)
+        gvecin = dotmv(fmatini,asvec(gvecin))
 
     if gvecout is not None:
-        gvecout = dotmv(fmatouti,gvecout)
+        gvecout = dotmv(fmatouti,asvec(gvecout))
 
     if gvecin is not None:
         a[...,0::2] -= gvecin[...,0::2]
         
 
     if fvecout is not None:
-        bvec = dotmv(fmatouti,fvecout)
+        bvec = dotmv(fmatouti,asvec(fvecout))
         a[...,1::2] = bvec[...,1::2] 
     else:
         bvec = np.zeros_like(avec)
@@ -3110,11 +3725,10 @@ def reflect(fvecin, rmat, fmatin = None, fmatout = None, fmatini = None, fmatout
     if gvecout is not None:
         a[...,1::2] -= gvecout[...,1::2]
         
-
-    out = dotmv(rmat,a, out = fvecout)
+    _out = dotmv(rmat,a)
     
-    avec[...,1::2] = out[...,1::2]
-    bvec[...,::2] = out[...,::2]
+    avec[...,1::2] = _out[...,1::2]
+    bvec[...,::2] = _out[...,::2]
     
     if gvecin is not None:
         avec[...,1::2] += gvecin[...,1::2]
@@ -3122,8 +3736,8 @@ def reflect(fvecin, rmat, fmatin = None, fmatout = None, fmatini = None, fmatout
     if gvecout is not None:
         bvec[...,0::2] += gvecout[...,0::2]
         
-    dotmv(fmatin,avec,out = fvecin)    
-    return dotmv(fmatout,bvec,out = out)
+    dotmv(fmatin,avec,out = fvecin)   
+    return dotmv(fmatout,bvec,out = fvecout)
 
 
 def transmit2x2(fvecin, cmat, fmatin = None, fmatout = None, fmatini = None, fmatouti = None, tmatin = None, tmatout = None, fvecout = None):
@@ -3317,7 +3931,7 @@ def transfer4x4(fvecin, kd, epsv, epsa,  beta = 0., phi = 0., nin = 1., nout = 1
         
         #make fresnel reflection of the input (forward propagating) field
         fin = f_iso(n = nin, beta  = beta, phi = phi)
-        alpha,fmatin = field_eig(beta = beta, phi = phi, epsilon = epsv[0], angles = epsa[0])
+        alpha,fmatin = field_eigensystem(beta = beta, phi = phi, epsilon = epsv[0], angles = epsa[0])
         
         t = T_mat(fmatin = fin, fmatout = fmatin, mode = +1)
         fveci = dotmv(t,fveci, out = fveci)
@@ -3332,7 +3946,7 @@ def transfer4x4(fvecin, kd, epsv, epsa,  beta = 0., phi = 0., nin = 1., nout = 1
       
     if reflect_out == True:
         #make fresnel reflection of the output (backward propagating) field
-        alpha,fmatout = field_eig(beta = beta, phi = phi, epsilon = epsv[-1], angles = epsa[-1])
+        alpha,fmatout = field_eigensystem(beta = beta, phi = phi, epsilon = epsv[-1], angles = epsa[-1])
         fout = f_iso(n = nout, beta  = beta, phi = phi)
         if fvecf is not None:
             t = T_mat(fmatin = fout, fmatout = fmatout, mode = -1)
@@ -3412,7 +4026,7 @@ def transfer2x2(evec, kd, epsv, epsa,  beta = 0., phi = 0., nin  = None, nout = 
         
     if nin is not None:
        fin = f_iso(n = nin, beta  = beta, phi = phi)
-       alpha,fout = field_eig(beta = beta, phi = phi, epsilon = epsv[0], angles = epsa[0])
+       alpha,fout = field_eigensystem(beta = beta, phi = phi, epsilon = epsv[0], angles = epsa[0])
        tmat = t_mat(fin,fout)
        evec = dotmv(tmat,evec)
     
@@ -3421,7 +4035,7 @@ def transfer2x2(evec, kd, epsv, epsa,  beta = 0., phi = 0., nin  = None, nout = 
     
     if nout is not None:
        fout = f_iso(n = nout, beta  = beta, phi = phi)
-       alpha,fin = field_eig(beta = beta, phi = phi, epsilon = epsv[-1], angles = epsa[-1])
+       alpha,fin = field_eigensystem(beta = beta, phi = phi, epsilon = epsv[-1], angles = epsa[-1])
        tmat = t_mat(fin,fout)
        dotmv(tmat,evec, out = evec)  
        
@@ -3480,7 +4094,7 @@ def transfer(fvecin, kd, epsv, epsa,  beta = 0., phi = 0., nin = 1., nout = 1.,
        
 transfer1d = transfer
         
-def avec(jones = (1,0), amplitude = 1., mode = +1, out = None):
+def amplitude_vector(jones = (1,0), amplitude = 1., mode = +1, out = None):
     """Constructs amplitude vector.
     
     Numpy broadcasting rules apply for jones, and amplitude parameters
@@ -3538,7 +4152,7 @@ def avec(jones = (1,0), amplitude = 1., mode = +1, out = None):
     out = np.multiply(out, amplitude[...,None] ,out = out)     
     return out
 
-def fvec(fmat, jones = (1,0),  amplitude = 1., mode = +1, out = None):
+def field_vector(fmat, jones = (1,0),  amplitude = 1., mode = +1, out = None):
     """Build field vector form a given polarization state, amplitude and mode.
     
     This function calls avec and then avec2fvec, see avec for details.
@@ -3577,11 +4191,10 @@ def fvec(fmat, jones = (1,0),  amplitude = 1., mode = +1, out = None):
     True
     """
     #a.shape != out.shape in general, so we are not using out argument here
-    a = avec(jones, amplitude, mode)
-    return avec2fvec(a, fmat, out = out)
+    a = amplitude_vector(jones, amplitude, mode)
+    return field2amplitude(a, fmat, out = out)
 
-
-def fvec2avec(fvec, fmat, normalize_fmat = True, out = None):
+def field2amplitude(fmat, fvec, normalize_fmat = True, out = None):
     """Converts field vector to amplitude vector
     
     Parameters
@@ -3603,11 +4216,12 @@ def fvec2avec(fvec, fmat, normalize_fmat = True, out = None):
         Amplitude vector
     """
     if normalize_fmat == True:
-        fmat = normalize_f(fmat)
-    fmati = inv(fmat)
-    return dotmv(fmati,fvec, out = out)
+        fmat = normalize_field_matrix(fmat)
+    fmati = inv(asmmat(fmat))
+    return dotmv(fmati,asvec(fvec), out = out)
 
-def avec2fvec(avec, fmat, normalize_fmat = True, out = None):
+
+def amplitude2field(fmat, avec, normalize_fmat = True, out = None):
     """Converts amplitude vector to field vector
     
     Parameters
@@ -3631,7 +4245,11 @@ def avec2fvec(avec, fmat, normalize_fmat = True, out = None):
     if normalize_fmat == True:
         fmat = normalize_f(fmat)
     return dotmv(fmat, avec, out = out)
-    
+
+def field_transfer(F,f, **kwargs):
+    return dotmv(F,asvec(f), **kwargs)
+
+
 __all__ = ["alphaf","alphaffi","phase_mat", "fvec", "avec", "fvec2avec",
            "avec2fvec","f_iso","ffi_iso","layer_mat","poynting","intensity",
            "transfer4x4","transfer","transfer2x2","reflect",

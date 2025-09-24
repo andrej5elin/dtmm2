@@ -145,6 +145,7 @@ def mode_refraction_mat(mask, k, epsilon = None, angles = None, aspect = 1., out
     else:
         return refraction_mat(epsilon, angles, beta, phi, out = out)
 
+
 def diffraction_mat(k,d,epsilon = None, angles = None, beta = None, phi = None, out = None):
     k = np.asarray(k)
     if k.ndim == 1:

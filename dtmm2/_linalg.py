@@ -7,7 +7,7 @@ in the linalg module.
 
 from __future__ import absolute_import, print_function, division
 from dtmm2.conf import NCDTYPE, NFDTYPE, NUMBA_TARGET,NUMBA_PARALLEL, NUMBA_CACHE, NUMBA_FASTMATH, CDTYPE, FDTYPE
-from numba import njit, prange, guvectorize, boolean
+from numba import njit, prange, guvectorize, boolean, vectorize
 import numpy as np
 from dtmm2.conf import deprecation
 
@@ -17,15 +17,55 @@ if not NUMBA_PARALLEL:
 #delaration for dot function
 DOTMV_DECL = [(NFDTYPE[:,:],NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:])]
 DOTMM_DECL = [(NFDTYPE[:,:],NFDTYPE[:,:],NFDTYPE[:,:]),(NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE[:,:])]
+ADDMMS_DECL = [(NFDTYPE[:,:],NFDTYPE[:,:],NFDTYPE,NFDTYPE[:,:]),(NCDTYPE[:,:],NCDTYPE[:,:],NCDTYPE,NCDTYPE[:,:])]
 DOTMD_DECL = [(NFDTYPE[:,:],NFDTYPE[:],NFDTYPE[:,:]),(NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])]
+DOTDM_DECL = [(NFDTYPE[:],NFDTYPE[:,:],NFDTYPE[:,:]),(NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])]
+
 DOTVV_DECL = [(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NCDTYPE[:],NCDTYPE[:])]      
 DOTMDM_DECL = [(NFDTYPE[:,:],NFDTYPE[:],NFDTYPE[:,:],NFDTYPE[:,:]),(NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])]
+
+MSS_DECL = [NFDTYPE(NFDTYPE,NFDTYPE),NCDTYPE(NCDTYPE,NCDTYPE)]
 #declarations for inverse functions
 INV_DECL = [(NCDTYPE[:, :], NCDTYPE[:, :]),(NFDTYPE[:, :], NFDTYPE[:, :])]
 EIG_DECL = [(NFDTYPE[:,:],boolean[:],NFDTYPE[:],NFDTYPE[:,:]), (NCDTYPE[:,:],boolean[:],NCDTYPE[:], NCDTYPE[:,:])]         
 
 CROSS_DECL = [(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NCDTYPE[:],NCDTYPE[:])]
 
+# when set to True, all numba function create temporary storage (if needed) to allow safe memory handling
+# this potentialy increases computation speed because of extra data copying, but 
+# the functions always give proper result. In case we set to False. We assume 
+# output array memmory is not shared with input memory. Most functions will still work
+# fine, but some may give wrong results if user sets output arrays sharing memory with input.
+USE_TEMPORARY_STORAGE = False
+
+@guvectorize([(NCDTYPE[:,:],boolean[:,:],NCDTYPE[:],NCDTYPE[:])],
+                 "(m,n),(m,n),(l)->(l)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _mask_array(a, mask, _dummy, out):
+    n = 0
+    for i in range(a.shape[0]):
+        for j in range(a.shape[1]):
+            if mask[i,j] == True:
+                if n < len(out):
+                    out[n] = a[i,j]
+                    n+=1
+
+@guvectorize([(NCDTYPE[:],boolean[:,:],NCDTYPE[:,:])],
+                 "(l),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _unmask_array(a, mask, out):
+    n = 0
+    for i in range(mask.shape[0]):
+        for j in range(mask.shape[1]):
+            if mask[i,j] == True:
+                if n < len(a):
+                    out[i,j] = a[n]
+                    n+=1
+            else:
+                out[i,j] = 0
+                    
+
+@njit(MSS_DECL, cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
+def _multiply(a,b):
+    return a*b
 
 @njit([NFDTYPE(NFDTYPE[:]),NFDTYPE(NCDTYPE[:])], cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
 def _vecabs2(v):
@@ -336,10 +376,9 @@ def _inv4x4(src,dst):
     dst[3,1] = dst31 * det
     dst[3,2] = dst32 * det
     dst[3,3] = dst33 * det
-        
-@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-def _dotmm4(a,b,out):
     
+@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _dotmm64(a,b,out):
     a0 = a[0,0]*b[0,0]+a[0,1]*b[1,0]+a[0,2]*b[2,0]+a[0,3]*b[3,0]
     a1 = a[0,0]*b[0,1]+a[0,1]*b[1,1]+a[0,2]*b[2,1]+a[0,3]*b[3,1]
     a2 = a[0,0]*b[0,2]+a[0,1]*b[1,2]+a[0,2]*b[2,2]+a[0,3]*b[3,2]
@@ -348,40 +387,127 @@ def _dotmm4(a,b,out):
     b0 = a[1,0]*b[0,0]+a[1,1]*b[1,0]+a[1,2]*b[2,0]+a[1,3]*b[3,0]
     b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1]+a[1,2]*b[2,1]+a[1,3]*b[3,1]
     b2 = a[1,0]*b[0,2]+a[1,1]*b[1,2]+a[1,2]*b[2,2]+a[1,3]*b[3,2]
-    b3 = a[1,0]*b[0,3]+a[1,1]*b[1,3]+a[1,2]*b[2,3]+a[1,3]*b[3,3] 
-
+    b3 = a[1,0]*b[0,3]+a[1,1]*b[1,3]+a[1,2]*b[2,3]+a[1,3]*b[3,3]  
+    
     c0 = a[2,0]*b[0,0]+a[2,1]*b[1,0]+a[2,2]*b[2,0]+a[2,3]*b[3,0]
     c1 = a[2,0]*b[0,1]+a[2,1]*b[1,1]+a[2,2]*b[2,1]+a[2,3]*b[3,1]
     c2 = a[2,0]*b[0,2]+a[2,1]*b[1,2]+a[2,2]*b[2,2]+a[2,3]*b[3,2]
-    c3 = a[2,0]*b[0,3]+a[2,1]*b[1,3]+a[2,2]*b[2,3]+a[2,3]*b[3,3]
+    c3 = a[2,0]*b[0,3]+a[2,1]*b[1,3]+a[2,2]*b[2,3]+a[2,3]*b[3,3]   
     
     d0 = a[3,0]*b[0,0]+a[3,1]*b[1,0]+a[3,2]*b[2,0]+a[3,3]*b[3,0]
     d1 = a[3,0]*b[0,1]+a[3,1]*b[1,1]+a[3,2]*b[2,1]+a[3,3]*b[3,1]
     d2 = a[3,0]*b[0,2]+a[3,1]*b[1,2]+a[3,2]*b[2,2]+a[3,3]*b[3,2]
-    d3 = a[3,0]*b[0,3]+a[3,1]*b[1,3]+a[3,2]*b[2,3]+a[3,3]*b[3,3]     
- 
+    d3 = a[3,0]*b[0,3]+a[3,1]*b[1,3]+a[3,2]*b[2,3]+a[3,3]*b[3,3]   
+    
+    e0 = a[4,0]*b[0,0]+a[4,1]*b[1,0]+a[4,2]*b[2,0]+a[4,3]*b[3,0]
+    e1 = a[4,0]*b[0,1]+a[4,1]*b[1,1]+a[4,2]*b[2,1]+a[4,3]*b[3,1]
+    e2 = a[4,0]*b[0,2]+a[4,1]*b[1,2]+a[4,2]*b[2,2]+a[4,3]*b[3,2]
+    e3 = a[4,0]*b[0,3]+a[4,1]*b[1,3]+a[4,2]*b[2,3]+a[4,3]*b[3,3]
+
+    f0 = a[5,0]*b[0,0]+a[5,1]*b[1,0]+a[5,2]*b[2,0]+a[5,3]*b[3,0]
+    f1 = a[5,0]*b[0,1]+a[5,1]*b[1,1]+a[5,2]*b[2,1]+a[5,3]*b[3,1]
+    f2 = a[5,0]*b[0,2]+a[5,1]*b[1,2]+a[5,2]*b[2,2]+a[5,3]*b[3,2]
+    f3 = a[5,0]*b[0,3]+a[5,1]*b[1,3]+a[5,2]*b[2,3]+a[5,3]*b[3,3]      
+        
     out[0,0] = a0
     out[0,1] = a1
     out[0,2] = a2
-    out[0,3] = a3
-
+    out[0,3] = a3  
+    
     out[1,0] = b0
     out[1,1] = b1
     out[1,2] = b2
     out[1,3] = b3  
-
+    
     out[2,0] = c0
     out[2,1] = c1
     out[2,2] = c2
-    out[2,3] = c3 
+    out[2,3] = c3  
     
     out[3,0] = d0
     out[3,1] = d1
     out[3,2] = d2
-    out[3,3] = d3 
+    out[3,3] = d3  
+    
+    out[4,0] = e0
+    out[4,1] = e1
+    out[4,2] = e2
+    out[4,3] = e3  
+    
+    out[5,0] = f0
+    out[5,1] = f1
+    out[5,2] = f2
+    out[5,3] = f3  
+    
+    
+@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _dotmm4(a,b,out):
+    a0 = a[0,0]*b[0,0]+a[0,1]*b[1,0]+a[0,2]*b[2,0]+a[0,3]*b[3,0]
+    a1 = a[0,0]*b[0,1]+a[0,1]*b[1,1]+a[0,2]*b[2,1]+a[0,3]*b[3,1]
+    a2 = a[0,0]*b[0,2]+a[0,1]*b[1,2]+a[0,2]*b[2,2]+a[0,3]*b[3,2]
+    a3 = a[0,0]*b[0,3]+a[0,1]*b[1,3]+a[0,2]*b[2,3]+a[0,3]*b[3,3] 
 
+    b0 = a[1,0]*b[0,0]+a[1,1]*b[1,0]+a[1,2]*b[2,0]+a[1,3]*b[3,0]
+    b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1]+a[1,2]*b[2,1]+a[1,3]*b[3,1]
+    b2 = a[1,0]*b[0,2]+a[1,1]*b[1,2]+a[1,2]*b[2,2]+a[1,3]*b[3,2]
+    b3 = a[1,0]*b[0,3]+a[1,1]*b[1,3]+a[1,2]*b[2,3]+a[1,3]*b[3,3]  
+    
+    c0 = a[2,0]*b[0,0]+a[2,1]*b[1,0]+a[2,2]*b[2,0]+a[2,3]*b[3,0]
+    c1 = a[2,0]*b[0,1]+a[2,1]*b[1,1]+a[2,2]*b[2,1]+a[2,3]*b[3,1]
+    c2 = a[2,0]*b[0,2]+a[2,1]*b[1,2]+a[2,2]*b[2,2]+a[2,3]*b[3,2]
+    c3 = a[2,0]*b[0,3]+a[2,1]*b[1,3]+a[2,2]*b[2,3]+a[2,3]*b[3,3]   
+    
+    d0 = a[3,0]*b[0,0]+a[3,1]*b[1,0]+a[3,2]*b[2,0]+a[3,3]*b[3,0]
+    d1 = a[3,0]*b[0,1]+a[3,1]*b[1,1]+a[3,2]*b[2,1]+a[3,3]*b[3,1]
+    d2 = a[3,0]*b[0,2]+a[3,1]*b[1,2]+a[3,2]*b[2,2]+a[3,3]*b[3,2]
+    d3 = a[3,0]*b[0,3]+a[3,1]*b[1,3]+a[3,2]*b[2,3]+a[3,3]*b[3,3]   
+           
+    out[0,0] = a0
+    out[0,1] = a1
+    out[0,2] = a2
+    out[0,3] = a3  
+    
+    out[1,0] = b0
+    out[1,1] = b1
+    out[1,2] = b2
+    out[1,3] = b3  
+    
+    out[2,0] = c0
+    out[2,1] = c1
+    out[2,2] = c2
+    out[2,3] = c3  
+    
+    out[3,0] = d0
+    out[3,1] = d1
+    out[3,2] = d2
+    out[3,3] = d3  
+    
+    
+@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _dotmm24(a,b,out):
+    a0 = a[0,0]*b[0,0]+a[0,1]*b[1,0]+a[0,2]*b[2,0]+a[0,3]*b[3,0]
+    a1 = a[0,0]*b[0,1]+a[0,1]*b[1,1]+a[0,2]*b[2,1]+a[0,3]*b[3,1]
+    a2 = a[0,0]*b[0,2]+a[0,1]*b[1,2]+a[0,2]*b[2,2]+a[0,3]*b[3,2]
+    a3 = a[0,0]*b[0,3]+a[0,1]*b[1,3]+a[0,2]*b[2,3]+a[0,3]*b[3,3] 
 
-@njit(DOTMM_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+    b0 = a[1,0]*b[0,0]+a[1,1]*b[1,0]+a[1,2]*b[2,0]+a[1,3]*b[3,0]
+    b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1]+a[1,2]*b[2,1]+a[1,3]*b[3,1]
+    b2 = a[1,0]*b[0,2]+a[1,1]*b[1,2]+a[1,2]*b[2,2]+a[1,3]*b[3,2]
+    b3 = a[1,0]*b[0,3]+a[1,1]*b[1,3]+a[1,2]*b[2,3]+a[1,3]*b[3,3]  
+    
+    out[0,0] = a0
+    out[0,1] = a1
+    out[0,2] = a2
+    out[0,3] = a3  
+    
+    out[1,0] = b0
+    out[1,1] = b1
+    out[1,2] = b2
+    out[1,3] = b3  
+    
+
+    
+@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _dotmm3(a,b,out):
     a0 = a[0,0]*b[0,0]+a[0,1]*b[1,0]+a[0,2]*b[2,0]
     a1 = a[0,0]*b[0,1]+a[0,1]*b[1,1]+a[0,2]*b[2,1]
@@ -389,39 +515,67 @@ def _dotmm3(a,b,out):
 
     b0 = a[1,0]*b[0,0]+a[1,1]*b[1,0]+a[1,2]*b[2,0]
     b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1]+a[1,2]*b[2,1]
-    b2 = a[1,0]*b[0,2]+a[1,1]*b[1,2]+a[1,2]*b[2,2]
-
+    b2 = a[1,0]*b[0,2]+a[1,1]*b[1,2]+a[1,2]*b[2,2] 
+    
     c0 = a[2,0]*b[0,0]+a[2,1]*b[1,0]+a[2,2]*b[2,0]
     c1 = a[2,0]*b[0,1]+a[2,1]*b[1,1]+a[2,2]*b[2,1]
     c2 = a[2,0]*b[0,2]+a[2,1]*b[1,2]+a[2,2]*b[2,2]
-    
-
+          
     out[0,0] = a0
     out[0,1] = a1
     out[0,2] = a2
-
+    
     out[1,0] = b0
     out[1,1] = b1
     out[1,2] = b2
-
+    
     out[2,0] = c0
     out[2,1] = c1
     out[2,2] = c2
     
-@njit(DOTMM_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+@njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _dotmm2(a,b,out):
     a0 = a[0,0]*b[0,0]+a[0,1]*b[1,0]
     a1 = a[0,0]*b[0,1]+a[0,1]*b[1,1]
 
     b0 = a[1,0]*b[0,0]+a[1,1]*b[1,0]
-    b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1] 
-   
+    b1 = a[1,0]*b[0,1]+a[1,1]*b[1,1]
+          
     out[0,0] = a0
     out[0,1] = a1
-
+    
     out[1,0] = b0
     out[1,1] = b1
     
+if USE_TEMPORARY_STORAGE:   
+    @njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+    def _dotmm(a,b,out):
+        tmp = np.empty_like(out)
+        for i in range(a.shape[0]):
+            for j in range(b.shape[1]):
+                tmp[i,j] = 0
+                for k in range(a.shape[1]):
+                    tmp[i,j] += a[i,k] *b[k,j] 
+        for i in range(out.shape[0]): 
+            out[i] = tmp[i]
+else:
+    @njit(DOTMM_DECL,  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+    def _dotmm(a,b,out):
+        # this function is potentialy unsafe if output array shares memory with a or b
+        # we only deal with special case, where we perform an inplace transform
+        if out is b:
+            # special case, we need to copy first to avoid overwriting b
+            b = b.copy()
+            if out is a:
+                a = b  
+        elif out is a:
+            a = a.copy()
+        for i in range(a.shape[0]):
+            for j in range(b.shape[1]):
+                out[i,j] = 0
+                for k in range(a.shape[1]):
+                    out[i,j] += a[i,k] *b[k,j] 
+                
 @njit([(NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotr2m(r,a,out):
     a0 = a[0,0]*r[0]-a[2,0]*r[1]
@@ -464,28 +618,27 @@ def _dotr2m(r,a,out):
     out[3,2] = d2
     out[3,3] = d3 
     
-    
 @njit([(NCDTYPE[:,:],NFDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotmr2(a,r,out):
     a0 = a[0,0]*r[0]-a[0,2]*r[1]
-    a1 = a[0,1]*r[0]-a[0,3]*r[1]
+    a1 = a[0,1]*r[0]+a[0,3]*r[1]
     a2 = a[0,0]*r[1]+a[0,2]*r[0]
-    a3 = a[0,1]*r[1]+a[0,3]*r[0] 
+    a3 = -a[0,1]*r[1]+a[0,3]*r[0] 
     
     b0 = a[1,0]*r[0]-a[1,2]*r[1]
-    b1 = a[1,1]*r[0]-a[1,3]*r[1]
+    b1 = a[1,1]*r[0]+a[1,3]*r[1]
     b2 = a[1,0]*r[1]+a[1,2]*r[0]
-    b3 = a[1,1]*r[1]+a[1,3]*r[0] 
+    b3 = -a[1,1]*r[1]+a[1,3]*r[0] 
 
     c0 = a[2,0]*r[0]-a[2,2]*r[1]
-    c1 = a[2,1]*r[0]-a[2,3]*r[1]
+    c1 = a[2,1]*r[0]+a[2,3]*r[1]
     c2 = a[2,0]*r[1]+a[2,2]*r[0]
-    c3 = a[2,1]*r[1]+a[2,3]*r[0] 
+    c3 = -a[2,1]*r[1]+a[2,3]*r[0] 
 
     d0 = a[3,0]*r[0]-a[3,2]*r[1]
-    d1 = a[3,1]*r[0]-a[3,3]*r[1]
+    d1 = a[3,1]*r[0]+a[3,3]*r[1]
     d2 = a[3,0]*r[1]+a[3,2]*r[0]
-    d3 = a[3,1]*r[1]+a[3,3]*r[0] 
+    d3 = -a[3,1]*r[1]+a[3,3]*r[0] 
  
     out[0,0] = a0
     out[0,1] = a1
@@ -507,6 +660,73 @@ def _dotmr2(a,r,out):
     out[3,2] = d2
     out[3,3] = d3 
     
+    
+@njit([(NCDTYPE[:,:],NFDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def _dotjr2(a,r,out):
+    a0 = a[0,0]*r[0]-a[0,2]*r[1]
+    a1 = a[0,1]*r[0]-a[0,3]*r[1]
+    a2 = a[0,0]*r[1]+a[0,2]*r[0]
+    a3 = a[0,1]*r[1]+a[0,3]*r[0] 
+    
+    b0 = a[1,0]*r[0]-a[1,2]*r[1]
+    b1 = a[1,1]*r[0]-a[1,3]*r[1]
+    b2 = a[1,0]*r[1]+a[1,2]*r[0]
+    b3 = a[1,1]*r[1]+a[1,3]*r[0] 
+
+    c0 = a[2,0]*r[0]-a[2,2]*r[1]
+    c1 = a[2,1]*r[0]-a[2,3]*r[1]
+    c2 = a[2,0]*r[1]+a[2,2]*r[0]
+    c3 = a[2,1]*r[1]+a[2,3]*r[0] 
+
+    d0 = a[3,0]*r[0]-a[3,2]*r[1]
+    d1 = a[3,1]*r[0]-a[3,3]*r[1]
+    d2 = a[3,0]*r[1]+a[3,2]*r[0]
+    d3 = a[3,1]*r[1]+a[3,3]*r[0] 
+    
+    if out.shape[0] == 6:
+    
+        e0 = a[4,0]*r[0]-a[4,2]*r[1]
+        e1 = a[4,1]*r[0]-a[4,3]*r[1]
+        e2 = a[4,0]*r[1]+a[4,2]*r[0]
+        e3 = a[4,1]*r[1]+a[4,3]*r[0] 
+    
+        f0 = a[5,0]*r[0]-a[5,2]*r[1]
+        f1 = a[5,1]*r[0]-a[5,3]*r[1]
+        f2 = a[5,0]*r[1]+a[5,2]*r[0]
+        f3 = a[5,1]*r[1]+a[5,3]*r[0]     
+    
+    out[0,0] = a0
+    out[0,1] = a1
+    out[0,2] = a2
+    out[0,3] = a3
+
+    out[1,0] = b0
+    out[1,1] = b1
+    out[1,2] = b2
+    out[1,3] = b3  
+
+    out[2,0] = c0
+    out[2,1] = c1
+    out[2,2] = c2
+    out[2,3] = c3 
+    
+    out[3,0] = d0
+    out[3,1] = d1
+    out[3,2] = d2
+    out[3,3] = d3 
+    
+    if out.shape[0] == 6:
+    
+        out[4,0] = e0
+        out[4,1] = e1
+        out[4,2] = e2
+        out[4,3] = e3 
+        
+        out[5,0] = f0
+        out[5,1] = f1
+        out[5,2] = f2
+        out[5,3] = f3     
+        
 @njit([(NFDTYPE[:],NCDTYPE[:],NCDTYPE[:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotr2v(r,a,out):
     out[0]= a[0]*r[0]-a[2]*r[1]
@@ -534,6 +754,21 @@ def _dotmv4(a, b, out):
     out[2]= out2
     out[3]= out3  
     
+@njit(DOTMV_DECL,cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _dotmv64(a, b, out):
+    out0 = b[0] * a[0,0] + b[1] * a[0,1] + b[2] * a[0,2] + b[3] * a[0,3] 
+    out1 = b[0] * a[1,0] + b[1] * a[1,1] + b[2] * a[1,2] + b[3] * a[1,3] 
+    out2 = b[0] * a[2,0] + b[1] * a[2,1] + b[2] * a[2,2] + b[3] * a[2,3] 
+    out3 = b[0] * a[3,0] + b[1] * a[3,1] + b[2] * a[3,2] + b[3] * a[3,3] 
+    out4 = b[0] * a[4,0] + b[1] * a[4,1] + b[2] * a[4,2] + b[3] * a[4,3] 
+    out5 = b[0] * a[5,0] + b[1] * a[5,1] + b[2] * a[5,2] + b[3] * a[5,3] 
+    out[0]= out0
+    out[1]= out1
+    out[2]= out2
+    out[3]= out3  
+    out[4]= out4  
+    out[5]= out5  
+    
 @njit(DOTMV_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _dotmv24(a, b, out):
     out0 = a[0,0] * b[0] + a[0,1] * b[1] + a[0,2] * b[2] +a[0,3] * b[3]
@@ -548,6 +783,27 @@ def _dotmv2(a, b, out):
     out[0]= out0
     out[1]= out1
     
+    
+if USE_TEMPORARY_STORAGE:   
+    @njit(DOTMV_DECL,cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+    def _dotmv(a, b, out):
+        tmp = np.empty_like(out)
+        for i in range(len(a)):
+            tmp[i] = a[i,0] * b[0]
+            for j in range(1,len(b)):
+                tmp[i] += a[i,j] * b[j]
+        for i in range(len(out)):
+            out[i] = tmp[i]
+else:
+    @njit(DOTMV_DECL,cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+    def _dotmv(a, b, out):
+        if out is b:
+            b = b.copy()
+        for i in range(len(a)):
+            out[i] = a[i,0] * b[0]
+            for j in range(1,len(b)):
+                out[i] += a[i,j] * b[j]
+                    
 @njit(DOTVV_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotvv2(a, b, out):
     out[0] = np.conj(a[0]) * b[0]  + np.conj(a[1]) * b[1]
@@ -567,63 +823,83 @@ def _dotvv4(a, b, out):
     out3 = np.conj(a[3]) * b[3]
     out[0] = out0+ out1 + out2 + out3
 
+
+# @njit(DOTDM_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+# def _dotdm4(a, b, out):
+#     for i in range(len(a)):
+        
+#         a0 = a[i,0]*a[0]
+#         a1 = a[i,1]*a[1]
+#         a2 = a[i,2]*a[2]
+#         a3 = a[i,3]*a[3] 
+        
+#         out[i,0] = a0
+#         out[i,1] = a1
+#         out[i,2] = a2
+#         out[i,3] = a3
+
     
 @njit(DOTMD_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotmd4(a, b, out):
-    a0 = a[0,0]*b[0]
-    a1 = a[0,1]*b[1]
-    a2 = a[0,2]*b[2]
-    a3 = a[0,3]*b[3] 
-    
-    out[0,0] = a0
-    out[0,1] = a1
-    out[0,2] = a2
-    out[0,3] = a3
-
-    a0 = a[1,0]*b[0]
-    a1 = a[1,1]*b[1]
-    a2 = a[1,2]*b[2]
-    a3 = a[1,3]*b[3] 
-    
-    out[1,0] = a0
-    out[1,1] = a1
-    out[1,2] = a2
-    out[1,3] = a3  
-
-    a0 = a[2,0]*b[0]
-    a1 = a[2,1]*b[1]
-    a2 = a[2,2]*b[2]
-    a3 = a[2,3]*b[3] 
-    
-    out[2,0] = a0
-    out[2,1] = a1
-    out[2,2] = a2
-    out[2,3] = a3    
- 
-    a0 = a[3,0]*b[0]
-    a1 = a[3,1]*b[1]
-    a2 = a[3,2]*b[2]
-    a3 = a[3,3]*b[3] 
-    
-    out[3,0] = a0
-    out[3,1] = a1
-    out[3,2] = a2
-    out[3,3] = a3
-    
+    for i in range(len(a)):
+        a0 = a[i,0]*b[0]
+        a1 = a[i,1]*b[1]
+        a2 = a[i,2]*b[2]
+        a3 = a[i,3]*b[3] 
+        
+        out[i,0] = a0
+        out[i,1] = a1
+        out[i,2] = a2
+        out[i,3] = a3
+        
 @njit(DOTMD_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def _dotmd2(a, b, out):
-    assert a.shape[0] == 2
-    a0 = a[0,0]*b[0]
-    a1 = a[0,1]*b[1]
+    for i in range(len(a)):
+        a0 = a[i,0]*b[0]
+        a1 = a[i,1]*b[1]
     
-    out[0,0] = a0
-    out[0,1] = a1
+        out[i,0] = a0
+        out[i,1] = a1
+        
+        
+if USE_TEMPORARY_STORAGE:   
+    @njit(DOTMD_DECL,cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+    def _dotmd(a, b, out):
+        tmp = np.zeros_like(out)
+        for i in range(len(a)):
+            for j in range(len(b)):
+                tmp[i,j] =  a[i,j] * b[j]
+        for i in range(len(out)):
+            out[i] = tmp[i]
+        
+else:
+    @njit(DOTMD_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+    def _dotmd(a, b, out):
+        if out is a:
+            a = a.copy()
+        for i in range(len(a)):
+            for j in range(len(b)):
+                out[i,j] =  a[i,j] * b[j]
+        
 
-    a0 = a[1,0]*b[0]
-    a1 = a[1,1]*b[1]
+        
+        
+@njit(ADDMMS_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)            
+def _addmms4(a,b,s,out):
+    for i in range(len(a)):
+        a0 = a[i,0]+b[i,0]*s
+        a1 = a[i,1]+b[i,1]*s
+        a2 = a[i,2]+b[i,2]*s
+        a3 = a[i,3]+b[i,3]*s
+        
+        out[i,0] = a0
+        out[i,1] = a1
+        out[i,2] = a2
+        out[i,3] = a3
+        
   
-    out[1,0] = a0
-    out[1,1] = a1
+
+
 
 @njit([(NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _dotmf4(a, b, out):
