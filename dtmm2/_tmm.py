@@ -4,30 +4,20 @@
 Low level stuff and numba optimization for the tmm module
 """
 
-import numpy as np
-import math
+from dtmm2.conf import NCDTYPE,NFDTYPE, NUDTYPE,  FDTYPE, NUMBA_TARGET, \
+                        NUMBA_CACHE, NUMBA_FASTMATH
 
-from dtmm2.conf import NCDTYPE,NFDTYPE, NUDTYPE, CDTYPE, FDTYPE, NUMBA_TARGET, \
-                        NUMBA_PARALLEL, NUMBA_CACHE, NUMBA_FASTMATH, DTMMConfig, deprecation
 from dtmm2.rotation import  _calc_rotations_uniaxial, _calc_rotations, _rotate_diagonal_tensor, _rotate_tensor
-from dtmm2.linalg import  dotmdm, dotmm, inv, dotmv
-from dtmm2._linalg import _dotr2m, _dotr2v, _dotmr2, _dotjr2
-from dtmm2._linalg import _dotmm4,_addmms4, _inv4x4, _dotmm24, _dotmm64, _dotmm4, _dotmd
-from dtmm2.data import refind2eps
-from dtmm2.rotation import rotation_vector2, rotation_matrix, rotate_tensor, \
-            rotate_diagonal_tensor, rotation_matrix_z, rotate_matrix,\
-                _rotate_field_columns,_rotate_field_rows, _rotate_matrix
-import dtmm2.rotation as rotation
+from dtmm2._linalg import _dotr2m, _dotjr2, _cross
+from dtmm2._linalg import _dotmm4,_addmms4, _inv4x4, _dotmm24, _dotmm64, _dotmd
+from dtmm2.rotation import _rotate_field_columns,_rotate_field_rows, _rotate_matrix
 
 import numba as nb
-from numba import prange
+import numpy as np
 import math
 
 # free space impedance
 Z0 = 376.73031366857 
-
-if NUMBA_PARALLEL == False:
-    prange = range
 
 sqrt = np.sqrt
 
@@ -48,7 +38,7 @@ def _auxiliary_matrix_eps(beta,eps,Lm):
     If Lm is set to a shape of 6x4, it also computes the elements of Pz matrix 
     (Eq. 19), that is, (Hz,Ez) = Pz @ (Ex,Hy,Ey,Hx). The first and last row of 
     the auxiliary matrix are the first and second row of the Pz matrix, the inner part
-    isthe Lm matrix.
+    is the Lm matrix.
     """
     #copy in case we are reusing eps memory for output
     eps0 = eps[0]
@@ -132,6 +122,7 @@ def _auxiliary_matrix_eps(beta,eps,Lm):
         Lm[3,1] = d42
         Lm[3,2] = d43
         Lm[3,3] = d44 
+        
     elif len(Lm) == 6:
 
         e0 = -eps4eps2m #eps_zx/eps_zz
@@ -433,13 +424,8 @@ def _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha):
     a2 = a*a
     c2 = c*c
     e2 = e*e
-    #b2 = b*b
-    #d2 = d*d
-    #g2 = g*g
-    
-    bd = b*d
-    #ac = a*c
-    
+
+    bd = b*d    
     ce = c*e
     ag = a*g
     
@@ -447,8 +433,11 @@ def _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha):
     a2g = a*ag
     
     t1 = a2 - bd + g
+    #t1 = a2 - bd - g
     t2 = 2*ace + a2g - bd*g - b*e2 - d*c2
+    #t2 = 2*ace - a2g + bd*g - b*e2 - d*c2
     t3 = ce + ag
+    #t3 = ce - ag
     
     t12 = t1*t1
     
@@ -456,6 +445,7 @@ def _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha):
     #t4 = t12 - 12*c2*d + 12*ac*e - 12*b*e2 - 12*bd*g 
     #t4 = t12 - 12*(c2*d - ac*e + b*e2 + bd*g) 
     t4 = t12 + 12*(t2 - ace - a2g) 
+    #t4 = t12 + 12*(t2 - ace + a2g) 
     
     #s = 2 * t1*t1*t1 - 36*a*t1*t3 + 108*t3*t3 + 108*a2*t2 - 72*t1*t2
     s = 2 * t12*t1 - 36*t1*(a*t3 +2*t2) + 108*(t3*t3 + a2*t2)
@@ -468,11 +458,11 @@ def _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha):
     shalf = 0.5*s
 
     sw = (shalf*shalf - t4*t4*t4)**0.5
-    wp = (shalf + sw)**(1/3.)
-    wm = (shalf - sw)**(1/3.)
+    wp = (shalf + sw)**(onethird)
+    wm = (shalf - sw)**(onethird)
     s2 = (wp + wm) * onethird
 
-    s1 = (3*a2 - 2*t1) * onethird
+    s1 = a2 - 2*t1*onethird
     s3 = 2 * (a2*a - a*t1 + 2*t3)
     s0 = (s1 + s2)**0.5
     
@@ -529,13 +519,13 @@ def _eigenvalues_uniaxial(beta,eps0,R,alpha):
         evpp = -v + sq
         evpm = -v - sq
         
-    if np.abs(evpp - evs) < ATOL:
-        evs = (evpp + evs)/2.
-        evpp = evs
+    # if np.abs(evpp - evs) < ATOL:
+    #     evs = (evpp + evs)/2.
+    #     evpp = evs
         
-    if np.abs(-evpm + evs) < ATOL:
-        evs = (-evpm + evs)/2.
-        evpp = -evs        
+    # if np.abs(-evpm + evs) < ATOL:
+    #     evs = (-evpm + evs)/2.
+    #     evpp = -evs        
         
     alpha[0] = evpp
     alpha[1] = evpm
@@ -613,6 +603,39 @@ def _eigenvalues_aux_vec(case,beta,phi,epsilon,angles,dummy,alpha,Lm):
         
     for i in range(len(dummy)):
         _rotate_field_rows(Lm[i],rv,Lm[i])
+        
+@nb.njit([NCDTYPE(NFDTYPE,NCDTYPE,NCDTYPE)], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _isotropic_eigenvalue(beta,eps,mu):  
+    epsmu = eps*mu
+    aout = sqrt(epsmu-beta**2)
+    return aout
+        
+@nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
+                 "(),(),(),(),(m,n)->(n),(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                               
+def _isotropic_eigenvalues_aux_vec(beta,phi,eps,mu,dummy,alpha,Lm):
+
+    a = _isotropic_eigenvalue(beta[0],eps[0],mu[0])
+    alpha[0] = a
+    alpha[1] = -a
+    alpha[2] = a
+    alpha[3] = -a
+    
+    rv = np.empty((2,),beta.dtype)
+    epsilon = np.empty((3,),eps.dtype)
+    epsilon[:] = eps[0]
+    
+    rv[0] = np.cos(phi[0])
+    rv[1] = np.sin(phi[0])
+    
+    _auxiliary_matrix_eps(beta[0],epsilon,Lm)
+    
+    if len(dummy) == 6:
+        _rotate_field_columns(rv, Lm[1:5], Lm[1:5])
+    elif len(dummy) == 4:
+        _rotate_field_columns(rv, Lm, Lm)
+        
+    for i in range(len(dummy)):
+        _rotate_field_rows(Lm[i],rv,Lm[i])
 
 @nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
                  "(),(),(k),(k),(l),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                               
@@ -682,7 +705,7 @@ def _poynting_z_real(field):
     return (tmp1-tmp2)*POYNTING_NORM 
         
 @nb.njit([(NCDTYPE[:,:], NCDTYPE[:,:])])
-def _normalize_matrix(fmat, out):
+def _normalize_field_matrix(fmat, out):
     for i in range(4):
         if fmat.shape[0] == 6:
             n = np.abs(_poynting_z_real(fmat[1:-1,i]))**0.5
@@ -742,7 +765,8 @@ def _copy_sorted(alpha,fmat, out_alpha, out_fmat):
 def _copy_sorted2(alpha,fmat, out_alpha, out_fmat):
     """Eigen modes sorting based on the computed poynting vector direction.
     If it cannot determine direction from the poyting vector, it silently
-    skips vector ordering
+    skips vector ordering. This may happen in case eigenvalues are complex with
+    no real part.
     """
     i = 0
     j = 1
@@ -763,6 +787,32 @@ def _copy_sorted2(alpha,fmat, out_alpha, out_fmat):
                 i = i + 2
             out_alpha[j] = alpha[k]
             out_fmat[:,j] = fmat[:,k]
+            j = j + 2
+            
+@nb.njit([(NCDTYPE[:],NCDTYPE[:])], cache = NUMBA_CACHE)
+def _copy_eigvals_sorted(alpha,out):
+    """Eigen modes sorting based on the computed poynting vector direction.
+    If it cannot determine direction from the poyting vector, it silently
+    skips vector ordering. This may happen in case eigenvalues are complex with
+    no real part.
+    """
+    i = 0
+    j = 1
+    
+    for k in range(4):
+        p = alpha[k].real
+
+        if p >= 0.:
+            if i > 3:
+                i = j
+                j = j + 2
+            out[i] = alpha[k]
+            i = i + 2
+        else:
+            if j > 3:
+                j = i
+                i = i + 2
+            out[j] = alpha[k]
             j = j + 2
             
 @nb.njit([NFDTYPE(NCDTYPE,NCDTYPE,NCDTYPE)], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)  
@@ -791,8 +841,8 @@ def _normalize_fresnel(e0,e1,e2,e3,F):
             
 
 @nb.guvectorize([(NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
-                 "(m,n)->(n),(m,n)", boundscheck=False,target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)               
-def _eig_vec(aux, alpha, fmat):
+                 "(m,n)->(n),(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)               
+def general_eigensystem(aux, alpha, fmat):
     """same as np.linalg.eig. For 4x4 matrix it also performs pynting vector 
     eigenvector sorting. Optionally, normalizes the vectors to unit intensity"""
     assert aux.shape[1] == 4
@@ -827,7 +877,27 @@ def _eig_vec(aux, alpha, fmat):
         # perform Pz@F
         _dotmm24(aux[0::5],F,fmat[0::5])
         
+_eig_vec = general_eigensystem
+     
+@nb.guvectorize([(NCDTYPE[:,:],NCDTYPE[:])],
+                 "(m,n)->(n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)               
+def general_eigenvalues(aux, alpha):
+    """same as np.linalg.eig. For 4x4 matrix it also performs pynting vector 
+    eigenvector sorting."""
+    assert aux.shape[1] == 4
+    assert aux.shape[0] in (4,6)
+    
+    if len(aux)==6:
+        alpha0 = np.linalg.eigvals(aux[1:5])        
+    else:
+        alpha0 = np.linalg.eigvals(aux)
         
+    _copy_eigvals_sorted(alpha0,alpha)
+    
+_eigvals_vec =  general_eigenvalues
+
+
+          
 @nb.njit([NCDTYPE(NFDTYPE,NCDTYPE,NCDTYPE,NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _isotropic_field_matrix_prime(beta,eps,mu,F):
     
@@ -879,17 +949,17 @@ def _isotropic_field_matrix_prime(beta,eps,mu,F):
         
         # computes Hz part of Pz.F
         beta_mu = beta/mu
-        F[0,0] = beta_mu * F[2,0]
-        F[0,1] = beta_mu * F[2,1]
-        F[0,2] = beta_mu * F[2,2]
-        F[0,3] = beta_mu * F[2,3]
+        F[0,0] = beta_mu * F[3,0]
+        F[0,1] = beta_mu * F[3,1]
+        F[0,2] = beta_mu * F[3,2]
+        F[0,3] = beta_mu * F[3,3]
         
         # computes Ez part of Pz.F
         beta_eps = -beta/eps
-        F[5,0] = beta_eps * F[1,0]
-        F[5,1] = beta_eps * F[1,1]
-        F[5,2] = beta_eps * F[1,2]
-        F[5,3] = beta_eps * F[1,3] 
+        F[5,0] = beta_eps * F[2,0]
+        F[5,1] = beta_eps * F[2,1]
+        F[5,2] = beta_eps * F[2,2]
+        F[5,3] = beta_eps * F[2,3] 
         
     return aout
         
@@ -915,23 +985,32 @@ def _isotropic_eigensystem_vec(beta,phi,rv,eps,mu,dummy,alpha,out):
     # compute R'.F'
     _dotr2m(rv,F,F)
     
+@nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:])],
+                 "(),(),(),(),(m,n)->(n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _isotropic_eigenvalues_vec(beta,phi,eps,mu,dummy,alpha):
+    a = _isotropic_eigenvalue(beta[0],eps[0],mu[0])
+    alpha[0] = a
+    alpha[1] = -a
+    alpha[2] = a
+    alpha[3] = -a
+    
 @nb.guvectorize([(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
                  "(),(),(j),(),(),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _beam_matrix_vec(beta,phi,rv,eps,mu,dummy,out):
     # compute alpha,F'
     _isotropic_field_matrix_prime(beta[0],eps[0],mu[0],out)
-    # compute F'.RT
-    _dotjr2(out,rv,out)
-   
+    
     if dummy.shape[0] == 6:    
         F = out[1:5]
     else:
         F = out
-    
+        
+    # compute F'.RT
+    _dotjr2(F,rv,F)
     # compute R'.F'.RT
     _dotr2m(rv,F,F)
     # normalize intensity
-    _normalize_matrix(out,out)
+    _normalize_field_matrix(out,out)
           
 @nb.njit([(NFDTYPE,NCDTYPE,NCDTYPE,NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _alphaf_eps_mu_iso(beta,eps,mu,alpha,F):
@@ -1214,102 +1293,102 @@ def _eigenvalues_biaxial(beta,eps,alpha):
     c = beta * _eps23 
     d = eps11 - _eps13 * eps13 
     e = eps12 - _eps13 * eps23 
-    g = beta2 - eps22 + _eps23 * eps23
+    g = -(eps22  -beta2 - _eps23 * eps23)
     
     _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha)
     
 
-    
 
-# @nb.njit([(NFDTYPE,NCDTYPE[:],NFDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-# def _eigenvectors_uniaxial(beta,eps0,R,alpha,F): 
-#     """computes eigenvalue alpha and eigenvector field matrix of uniaxial material"""
-#     #uniaxial case
-#     ct = R[2,2]
-#     st = -R[2,0] 
     
-#     sf = -R[0,1]
-#     cf = R[1,1]
+@nb.njit([(NFDTYPE,NCDTYPE[:],NFDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _eigenvectors_uniaxial(beta,eps0,R,alpha,F): 
+    """computes eigenvalue alpha and eigenvector field matrix of uniaxial material"""
+    #uniaxial case
+    ct = R[2,2]
+    st = -R[2,0] 
+    
+    sf = -R[0,1]
+    cf = R[1,1]
 
-#     eps11 = eps0[0]
-#     ev02 =  eps11 - beta * beta
+    eps11 = eps0[0]
+    ev02 =  eps11 - beta * beta
     
-#     evpp = alpha[0] 
-#     evpm = alpha[1]
-#     evs = alpha[2]
+    evpp = alpha[0] 
+    evpm = alpha[1]
+    evs = alpha[2]
     
-#     if beta == 0.:
-#         # we must hanlde the beta = 0 case because in case st = 0, we get invalid
-#         # eigenvectors.
-#         if st == 0.: 
-#             # this is the only combination that yields degenerate case for any
-#             # phi angle. Therefore, in order to preserve proper eigenvalue sorting
-#             # we must enforce the phi = 0 here, so sf=0 and cf=1 to return the
-#             # solution bound to the eigenframe of the material.
-#             sf = 0.
-#             cf = 1.
+    if beta == 0.:
+        # we must hanlde the beta = 0 case because in case st = 0, we get invalid
+        # eigenvectors.
+        if st == 0.: 
+            # this is the only combination that yields degenerate case for any
+            # phi angle. Therefore, in order to preserve proper eigenvalue sorting
+            # we must enforce the phi = 0 here, so sf=0 and cf=1 to return the
+            # solution bound to the eigenframe of the material.
+            sf = 0.
+            cf = 1.
         
-#         # compared to beta !=0 case, we do not have dependence on st here.
-#         # the eigenvectors are only a function of the phi angle.
+        # compared to beta !=0 case, we do not have dependence on st here.
+        # the eigenvectors are only a function of the phi angle.
         
-#         eps11sf = eps11 * sf
-#         evssf = evs*sf
-#         evscf = evs*cf
-#         eps11cf = eps11*cf
+        eps11sf = eps11 * sf
+        evssf = evs*sf
+        evscf = evs*cf
+        eps11cf = eps11*cf
 
-#         F[0,2] = -evssf
-#         F[1,2] = -eps11sf
-#         F[2,2] = evscf
-#         F[3,2] = -eps11cf
+        F[0,2] = -evssf
+        F[1,2] = -eps11sf
+        F[2,2] = evscf
+        F[3,2] = -eps11cf
         
-#         F[0,3] = -evssf
-#         F[1,3] = eps11sf 
-#         F[2,3] = evscf 
-#         F[3,3] = eps11cf
+        F[0,3] = -evssf
+        F[1,3] = eps11sf 
+        F[2,3] = evscf 
+        F[3,3] = eps11cf
         
-#         F[0,0] = cf
-#         F[1,0] = evpp *cf
-#         F[2,0] = sf
-#         F[3,0] = -evpp *sf 
+        F[0,0] = cf
+        F[1,0] = evpp *cf
+        F[2,0] = sf
+        F[3,0] = -evpp *sf 
         
-#         F[0,1] = cf
-#         F[1,1] = evpm *cf
-#         F[2,1] = sf
-#         F[3,1] = -evpm *sf    
+        F[0,1] = cf
+        F[1,1] = evpm *cf
+        F[2,1] = sf
+        F[3,1] = -evpm *sf    
         
-#     else:
-#         # general case
-#         sfst = (R[1,2])
-#         cfst = (R[0,2])                   
+    else:
+        # general case
+        sfst = (R[1,2])
+        cfst = (R[0,2])                   
                                     
-#         ctbeta = ct * beta
-#         ctbetaeps11 = ctbeta / eps11
-#         eps11sfst = eps11 * sfst
-#         evssfst = evs*sfst
-#         evscfst = evs*cfst
-#         evsctbeta = evs*ctbeta
-#         ev02cfst = ev02*cfst
-#         ev02cfsteps11 = ev02cfst/eps11
+        ctbeta = ct * beta
+        ctbetaeps11 = ctbeta / eps11
+        eps11sfst = eps11 * sfst
+        evssfst = evs*sfst
+        evscfst = evs*cfst
+        evsctbeta = evs*ctbeta
+        ev02cfst = ev02*cfst
+        ev02cfsteps11 = ev02cfst/eps11
 
-#         F[0,2] = evssfst 
-#         F[1,2] = eps11sfst
-#         F[2,2] = ctbeta - evscfst
-#         F[3,2] = ev02cfst - evsctbeta    
+        F[0,2] = evssfst 
+        F[1,2] = eps11sfst
+        F[2,2] = ctbeta - evscfst
+        F[3,2] = ev02cfst - evsctbeta    
 
-#         F[0,3] = -evssfst
-#         F[1,3] = eps11sfst
-#         F[2,3] = evscfst + ctbeta
-#         F[3,3] = ev02cfst + evsctbeta
+        F[0,3] = -evssfst
+        F[1,3] = eps11sfst
+        F[2,3] = evscfst + ctbeta
+        F[3,3] = ev02cfst + evsctbeta
         
-#         F[0,0] = evpp*ctbetaeps11 - ev02cfsteps11
-#         F[1,0] = ctbeta - evpp *cfst 
-#         F[2,0] = -sfst
-#         F[3,0] = evpp *sfst
+        F[0,0] = evpp*ctbetaeps11 - ev02cfsteps11
+        F[1,0] = ctbeta - evpp *cfst 
+        F[2,0] = -sfst
+        F[3,0] = evpp *sfst
         
-#         F[0,1] = -evpm*ctbetaeps11 + ev02cfsteps11
-#         F[1,1] = evpm *cfst - ctbeta
-#         F[2,1] = sfst
-#         F[3,1] = -evpm *sfst 
+        F[0,1] = -evpm*ctbetaeps11 + ev02cfsteps11
+        F[1,1] = evpm *cfst - ctbeta
+        F[2,1] = sfst
+        F[3,1] = -evpm *sfst 
  
         
 @nb.njit([(NFDTYPE,NCDTYPE[:],NFDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
@@ -1318,6 +1397,9 @@ def _eigenvectors_uniaxial(beta,eps0,R,alpha,F):
     #uniaxial case
     ct = R[2,2]
     st = -R[2,0] 
+
+    sf = -R[0,1]
+    cf = R[1,1]
     
     eps11 = eps0[0]
     ev02 =  eps11 - beta * beta
@@ -1361,8 +1443,8 @@ def _eigenvectors_uniaxial(beta,eps0,R,alpha,F):
         
         F[0,2] = 0
         F[1,2] = 0
-        F[2,2] = 1
-        F[3,2] = -ct*n   
+        F[2,2] = cf
+        F[3,2] = -ct*n  
         
     if np.abs(alpha[1] - alpha[3]) > ATOL:
     
@@ -1386,7 +1468,179 @@ def _eigenvectors_uniaxial(beta,eps0,R,alpha,F):
         F[0,3] = 0
         F[1,3] = 0
         F[2,3] = 1
-        F[3,3] = ct*n        
+        F[3,3] = ct*n     
+        
+@nb.njit([(NCDTYPE[:,:],NUDTYPE)],
+                  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _move_pivot_col(A,col):
+    first_col = A[:,0].copy()
+    A[:,0] = A[:,col]
+    A[:,col] = first_col
+    
+@nb.njit([(NCDTYPE[:,:],NUDTYPE)],
+                  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def _move_pivot_row(A,row):
+    first_row = A[0].copy()
+    A[0] = A[row]
+    A[row] = first_row      
+
+@nb.njit([(NCDTYPE[:,:],)],
+                  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)  
+def _reduce_rows_top(A):
+    for i in range(len(A)-1):
+        A[i] = A[i] - A[i,0]/A[-1,0]*A[-1]
+
+@nb.njit([(NCDTYPE[:,:],)],
+                  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)         
+def _reduce_rows_bottom(A):
+    for i in range(1,len(A)):
+        A[i] = A[i] - A[i,0]/A[0,0]*A[0]
+    
+@nb.njit([(NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
+                  cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH) 
+def _eigenvectors(alpha,aux, out):
+    
+    assert aux.shape[1] == 4
+    assert aux.shape[0] in (4,6)
+    
+    if len(aux)==6:
+        L = aux[1:5].copy()
+        F = out[1:5]
+    else:
+        L = aux.copy()
+        F = out
+        
+        
+    for i in (0,1,2,3):
+        if not i in (2,3) or np.abs(alpha[i-2] - alpha[i]) >= ATOL:
+            a = alpha[i]
+            A = L - np.eye(4)*a
+            p = [0,1,2,3]
+          
+            
+            imax = np.argmax(np.abs(A))
+            col = imax % A.shape[1]
+            row = imax // A.shape[0]
+            
+            _move_pivot_col(A,col)
+            _move_pivot_row(A,row)
+            
+            p[0] = col
+            p[col] = 0
+
+            _reduce_rows_bottom(A)
+            
+            T = A[1:,1:]
+            
+            imax = np.argmax(np.abs(T))
+            col = imax % T.shape[1]
+            row = imax // T.shape[0]
+            
+            _move_pivot_col(A[:,1:],col)
+            _move_pivot_row(A[1:],row)    
+                    
+            old = p[1]
+            p[1] = p[col+1]
+            p[col+1] = old
+            
+            _reduce_rows_bottom(A[1:,1:])
+            _reduce_rows_top(A[0:2,1:])
+            
+            T = A[2:,2:]
+            
+            imax = np.argmax(np.abs(T))
+            col = imax % T.shape[1]
+            row = imax // T.shape[0]
+            
+            _move_pivot_col(A[:,2:],col)
+            _move_pivot_row(A[2:],row)  
+             
+            old = p[2]
+            p[2] = p[col+2]
+            p[col+2] = old    
+            
+            _reduce_rows_bottom(A[2:,2:])
+            
+            if np.abs(alpha[i%2] - alpha[(i)%2+2]) >= ATOL:
+                _reduce_rows_top(A[0:3,2:])
+                    
+                F[p[0],i] = -A[0,-1]/A[0,0]
+                F[p[1],i] = -A[1,-1]/A[1,1]
+                F[p[2],i] = -A[2,-1]/A[2,2]
+                F[p[3],i] = 1
+            else:
+                F[p[0],i] = -A[0,-2]/A[0,0]
+                F[p[1],i] = -A[1,-2]/A[1,1]
+                F[p[2],i] = 1
+                F[p[3],i] = 0                  
+            
+            
+        if i in (0,1):
+            if np.abs(alpha[i] - alpha[i+2]) < ATOL:
+                F[p[0],i+2] = -A[0,-1]/A[0,0]
+                F[p[1],i+2] = -A[1,-1]/A[1,1]
+                F[p[2],i+2] = 0
+                F[p[3],i+2] = 1  
+                
+    if len(aux)==6:
+        _normalize_fresnel(aux[5,0],aux[5,1],aux[5,2],aux[5,3],F)
+        # perform Pz@F
+        _dotmm24(aux[0::5],F,out[0::5])
+        
+        
+@nb.njit([(NCDTYPE[:,:],NCDTYPE[:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def _nonmagnetic_eigenvalues(aux, alpha): 
+    """Computes eigenvalue alpha from auxiliary matrix assuming non-magnetic form 
+    of the auxiliary matrix. """
+    
+    # These are all non-zero elements
+    
+    a = -aux[0,0]
+    b = aux[0,1]
+    c = -aux[0,2] 
+    d = aux[1,0]  
+    e = aux[1,2]
+    f = -aux[2,3]    #should be -1
+    g = aux[3,2]
+    
+    # The rest are all zero and f should be one, make sure this is the case
+    assert f == 1. and aux[0,3] == 0. and aux[1,3] == 0. and aux[3,3] == 0.
+    assert aux[2,0] == 0. and aux[2,1] == 0. and aux[2,2] == 0.
+    
+    _eigenvalues_biaxial_aux(a,b,c,d,e,g,alpha)
+
+@nb.guvectorize([(NCDTYPE[:,:],NCDTYPE[:])],
+                 "(m,n)->(n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)               
+def nonmagnetic_eigenvalues(aux, alpha):
+
+    assert aux.shape[1] == 4
+    assert aux.shape[0] in (4,6)
+    
+    if len(aux)==6:
+        _nonmagnetic_eigenvalues(aux[1:5], alpha)       
+    else:
+        _nonmagnetic_eigenvalues(aux, alpha) 
+          
+@nb.guvectorize([(NCDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])],
+                 "(m,n)->(n),(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)               
+def nonmagnetic_eigensystem(aux, alpha, fmat):
+
+    assert aux.shape[1] == 4
+    assert aux.shape[0] in (4,6)
+    
+    if len(aux)==6:
+        L = aux[1:5]
+        F = fmat[1:5]
+    else:
+        L = aux
+        F = fmat
+    _nonmagnetic_eigenvalues(L, alpha)  
+    _eigenvectors(alpha,L,F)
+    
+    if len(aux)==6:
+        _normalize_fresnel(aux[5,0],aux[5,1],aux[5,2],aux[5,3],F)
+        # perform Pz@F
+        _dotmm24(aux[0::5],F,fmat[0::5])
 
 @nb.njit([(NFDTYPE,NCDTYPE[:],NFDTYPE[:,:],NCDTYPE[:],NCDTYPE[:,:])], cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _alphaf_uniaxial(beta,eps0,R,alpha,F): 
@@ -1589,7 +1843,7 @@ def _epsilon_eigensystem(case,beta,phi,epsv,epsa,dummy,alpha,out):
         if CASE == 5:
             _alphaf_eps_iso(beta,eps,alpha,F)
             #no need to normalize... the eigenvectors are already nirmalized
-            _normalize_matrix(F,F)
+            _normalize_field_matrix(F,F)
         else:
             _alphaf_eps_iso(beta,eps,alpha,F)
             #no need to normalize... the eigenvectors are already nirmalized
@@ -1620,11 +1874,14 @@ def _epsilon_eigensystem(case,beta,phi,epsv,epsa,dummy,alpha,out):
         e1 = -beta/eps[2] #beta/eps_zz
         e2 = -eps[5]/eps[2] #eps_zy/eps_zz
         
-        _alphaf_biaxial(beta,eps,alpha,F)
+        #_alphaf_biaxial(beta,eps,alpha,F)
         
-        #_auxiliary_matrix_eps(beta[0],eps,F) #calculate Lm matrix and put it to F
+        _auxiliary_matrix_eps(beta,eps,F) #calculate Lm matrix and put it to F
+        _nonmagnetic_eigenvalues(F,alpha)
+        #_eigenvectors(alpha,F,F)
         #alpha0,F0 = np.linalg.eig(F)
         #_copy_sorted2(alpha0,F0,alpha,F)#copy data and sort it
+        _eigenvectors(alpha,F,F)
         _normalize_fresnel(e0,e1,e2,0.,F)
         
     if CASE == 5:
@@ -1669,19 +1926,15 @@ def _epsilon_eigensystem_vec(case,beta,phi,epsv,epsa,dummy,alpha,out):
 @nb.guvectorize([(NUDTYPE[:],NFDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
                  "(),(),(),(),(k),(l),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _epsilon_transfer_matrix_vec(case,kd,beta,phi,epsv,epsa,dummy,out):
-    """eigenvalue solver. Depending on the material parameter
-    we choose isotropic, uniaxial  or a biaxial solver.
-    
-    Becaue the auxiliary matrix is written in the rotated frame (in the plane of incidence with phi = 0)
-    We need to rotate the computed vectors using _dotr2m 
-    """
     alpha = np.empty((4,),out.dtype)
+    
     _epsilon_eigensystem(case[0],beta[0],phi[0],epsv,epsa,dummy,alpha,out)
     
     if dummy.shape[0] == 6:
         F = out[1:5]
     else:
         F = out
+    Fi = np.empty_like(F)
 
     alpha[0] =  np.exp((1j*kd[0])*alpha[0])
     alpha[1] =  np.exp((1j*kd[0])*alpha[1])
@@ -1689,12 +1942,12 @@ def _epsilon_transfer_matrix_vec(case,kd,beta,phi,epsv,epsa,dummy,out):
     alpha[3] =  np.exp((1j*kd[0])*alpha[3])
     
     _dotmd(out,alpha,out)
-    _inv4x4(F,F)
+    _inv4x4(F,Fi)
     
     if len(out) == 6:
-        _dotmm64(out,F,out)
+        _dotmm64(out,Fi,out)
     else:
-        _dotmm4(out,F,out)
+        _dotmm4(out,Fi,out)
         
 @nb.guvectorize([(NUDTYPE[:],NFDTYPE[:],NFDTYPE[:],NCDTYPE[:],NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:])],
                  "(),(),(),(k),(l),(m,n)->(n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
@@ -1784,65 +2037,105 @@ def _eigenvalues_field_transfer_matrix(kd, alpha, aux, out):
     else:
         M = out[1:5]
         L = aux[1:5]
+    
+    fact = 1j*kd[0]
+    
+    if fact == 0j:
+        # return identity. 
+        M[...] = 0
         
-    l0 = alpha[0]
-    l1 = alpha[1]
-    l2 = alpha[2]
-    l3 = alpha[3]
+        M[0,0] = 1.
+        M[1,1] = 1.
+        M[2,2] = 1.
+        M[3,3] = 1.
+    else: 
         
-    l02 = l0*l0
-    l12 = l1*l1
-    l22 = l2*l2
-    l32 = l3*l3
-    
-    M[0,0] = 1.
-    M[0,1] = l0
-    M[0,2] = l02
-    M[0,3] = l02 * l0
-
-    M[1,0] = 1.
-    M[1,1] = l1
-    M[1,2] = l12
-    M[1,3] = l12 * l1
- 
-    M[2,0] = 1.
-    M[2,1] = l2
-    M[2,2] = l22
-    M[2,3] = l22 * l2
-    
-    M[3,0] = 1.
-    M[3,1] = l3
-    M[3,2] = l32
-    M[3,3] = l32 * l3
-    
-    _inv4x4(M,M)
+        l0 = alpha[0]
+        l1 = alpha[1]
+        l2 = alpha[2]
+        l3 = alpha[3]
+            
+        l02 = l0*l0
+        l12 = l1*l1
+        l22 = l2*l2
+        l32 = l3*l3
         
-    f0 = np.exp(1j * kd[0] * l0)
-    f1 = np.exp(1j * kd[0] * l1)
-    f2 = np.exp(1j * kd[0] * l2)
-    f3 = np.exp(1j * kd[0] * l3)
+        M[0,0] = 1.
+        M[0,1] = l0
+        M[0,2] = l02
+        M[0,3] = l02 * l0
     
-    b0 = M[0,0] * f0 + M[0,1] * f1 +  M[0,2] * f2 + M[0,3] * f3 
-    b1 = M[1,0] * f0 + M[1,1] * f1 +  M[1,2] * f2 + M[1,3] * f3 
-    b2 = M[2,0] * f0 + M[2,1] * f1 +  M[2,2] * f2 + M[2,3] * f3 
-    b3 = M[3,0] * f0 + M[3,1] * f1 +  M[3,2] * f2 + M[3,3] * f3 
-           
-    M[...] = 0
-    
-    M[0,0] = b0
-    M[1,1] = b0
-    M[2,2] = b0
-    M[3,3] = b0
-    
-    _addmms4(M,L,b1, M)
-    
-    tmp = L.copy()
-    
-    _dotmm4(tmp,L,tmp)
-    _addmms4(M,tmp,b2, M)
-    _dotmm4(tmp,L,tmp)
-    _addmms4(M,tmp,b3, M)
+        M[1,0] = 1.
+        M[1,1] = l1
+        M[1,2] = l12
+        M[1,3] = l12 * l1
         
+        
+        if np.abs(l2 - l0) > ATOL:   
+     
+            M[2,0] = 1.
+            M[2,1] = l2
+            M[2,2] = l22
+            M[2,3] = l22 * l2
+        else:
+            # use derivatives instead...
+            M[2,0] = 0.
+            M[2,1] = 1/fact
+            M[2,2] = 2 * l2 /fact
+            M[2,3] = 3 *l22   / fact 
+            
+        if np.abs(l3 - l1) > ATOL:   
+            M[3,0] = 1.
+            M[3,1] = l3
+            M[3,2] = l32
+            M[3,3] = l32 * l3
+            
+        else:
+            M[3,0] = 0.
+            M[3,1] = 1/fact
+            M[3,2] = 2*l3/fact
+            M[3,3] = 3*l32   /fact         
+        
+        _inv4x4(M,M)
+            
+        f0 = np.exp(1j * kd[0] * l0)
+        f1 = np.exp(1j * kd[0] * l1)
+        f2 = np.exp(1j * kd[0] * l2)
+        f3 = np.exp(1j * kd[0] * l3)
+        
+        b0 = M[0,0] * f0 + M[0,1] * f1 +  M[0,2] * f2 + M[0,3] * f3 
+        b1 = M[1,0] * f0 + M[1,1] * f1 +  M[1,2] * f2 + M[1,3] * f3 
+        b2 = M[2,0] * f0 + M[2,1] * f1 +  M[2,2] * f2 + M[2,3] * f3 
+        b3 = M[3,0] * f0 + M[3,1] * f1 +  M[3,2] * f2 + M[3,3] * f3 
+    
+        #b0 = 0.5 * l22*f0 + l22*f1 -l02 * f2 -l02 * f3
+        #b0 = b0/(l2+l0)/(l2-l0)
+        
+        #b1 = 0.5 * l23*f0 + l23*f1 -l03 * f2 -l03 * f3
+        #b1 = b1/(l2+l0)/(l2-l0)/l0/l2
+        
+        #b2 = -0.5 * (f0+f1-f2-f3)
+        #b2 = b2/(l2+l0)/(l2-l0)
+        
+        #b3 = -0.5 * (f0*l0-f1*l2+l0*f2-l0*f3)
+        #b3 = b3/(l2+l0)/(l2-l0)/l0/l2
+               
+        M[...] = 0
+        
+        M[0,0] = b0
+        M[1,1] = b0
+        M[2,2] = b0
+        M[3,3] = b0
+        
+        _addmms4(M,L,b1, M)
+        
+        tmp = L.copy()
+        
+        _dotmm4(tmp,L,tmp)
+        _addmms4(M,tmp,b2, M)
+        _dotmm4(tmp,L,tmp)
+        _addmms4(M,tmp,b3, M)
+            
     if len(aux) == 6:
         _dotmm24(aux[0::5],M,out[0::5])
         
@@ -1853,5 +2146,35 @@ def _phase_matrix_vec(alpha,kd,out):
     out[...] = np.exp(NCDTYPE(1j)*kd[0]*alpha)
 
 
+
+@nb.guvectorize([(NCDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],
+                 "(m),(n,m)->(n,m)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)                                                                   
+def eigenvectors(alpha,L,out):
+    _eigenvectors(alpha,L,out)
+    
+    
+@nb.njit([(NCDTYPE[:],NCDTYPE[:],NCDTYPE[:])]) 
+def _poynting_vector(e,h,p):
+    _cross(e,h,p)
+    p[0] = p[0] * POYNTING_NORM
+    p[1] = p[1] * POYNTING_NORM
+    p[2] = p[2] * POYNTING_NORM
+    
+@nb.guvectorize([(NCDTYPE[:],NCDTYPE[:],NCDTYPE[:])],"(n),(n)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def _poynting_vector_vec(e,h,p):
+    _poynting_vector(e,h,p)
+    
+@nb.njit([NFDTYPE(NCDTYPE[:])], cache = NUMBA_CACHE)
+def _field_intensity(field):
+    """Computes real part of the poynting vector from the field vector"""
+    return np.abs(_poynting_z_real(field))
+  
+@nb.njit([NCDTYPE(NCDTYPE[:])], cache = NUMBA_CACHE)
+def _poynting_z(field):
+    """Computes complex poynting vector from the field vector"""
+    assert len(field) == 4
+    tmp1 = field[0] * np.conj(field[1]) 
+    tmp2 = field[2] * np.conj(field[3])
+    return (tmp1-tmp2)*POYNTING_NORM   
 
 

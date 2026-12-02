@@ -33,3 +33,7 @@ doc/__pycache__
 .ipynb*
 
 */.DS_Store
+
+# Project data and documents
+*.pdf
+*.key

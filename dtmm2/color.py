@@ -26,7 +26,7 @@ Color conversion
 
 from __future__ import absolute_import, print_function, division
 
-from dtmm.conf import FDTYPE, NUMBA_TARGET, NFDTYPE, NUMBA_CACHE, DATAPATH, CMF
+from dtmm2.conf import FDTYPE, NUMBA_TARGET, NFDTYPE, NUMBA_CACHE, DATAPATH, CMF
 
 import numpy as np
 import numba
@@ -611,7 +611,7 @@ def _lxn(x,i,dx, ndim):
    
 if __name__ == "__main__":
     import doctest
-    doctest.testmod()
+    #doctest.testmod()
     import matplotlib.pyplot as plt
     num = 81
     for num in (81,41,21,11,5):

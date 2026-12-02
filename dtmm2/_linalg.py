@@ -38,20 +38,20 @@ CROSS_DECL = [(NFDTYPE[:],NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NCDTYPE[:],NCDTYPE[
 # fine, but some may give wrong results if user sets output arrays sharing memory with input.
 USE_TEMPORARY_STORAGE = False
 
-@guvectorize([(NCDTYPE[:,:],boolean[:,:],NCDTYPE[:],NCDTYPE[:])],
-                 "(m,n),(m,n),(l)->(l)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+@guvectorize([(NCDTYPE[:,:],boolean[:,:],NCDTYPE[:],NCDTYPE[:]),(NFDTYPE[:,:],boolean[:,:],NFDTYPE[:],NCDTYPE[:])],
+                 "(m,n),(m,n),(l)->(l)",boundscheck = False, target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
 def _mask_array(a, mask, _dummy, out):
     n = 0
-    for i in range(a.shape[0]):
-        for j in range(a.shape[1]):
+    for i in range(mask.shape[0]):
+        for j in range(mask.shape[1]):
             if mask[i,j] == True:
                 if n < len(out):
                     out[n] = a[i,j]
                     n+=1
 
-@guvectorize([(NCDTYPE[:],boolean[:,:],NCDTYPE[:,:])],
+@guvectorize([(NCDTYPE[:],boolean[:,:],NCDTYPE[:,:]),(NFDTYPE[:],boolean[:,:],NFDTYPE[:,:])],
                  "(l),(m,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _unmask_array(a, mask, out):
+def unmask_array(a, mask, out):
     n = 0
     for i in range(mask.shape[0]):
         for j in range(mask.shape[1]):
@@ -59,30 +59,35 @@ def _unmask_array(a, mask, out):
                 if n < len(a):
                     out[i,j] = a[n]
                     n+=1
+                else:
+                    raise ValueError("Invalid input array for a given mask")
             else:
                 out[i,j] = 0
-                    
-
-@njit(MSS_DECL, cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
-def _multiply(a,b):
-    return a*b
+                
+# @njit(MSS_DECL, cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
+# def _multiply(a,b):
+#     return a*b
 
 @njit([NFDTYPE(NFDTYPE[:]),NFDTYPE(NCDTYPE[:])], cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
-def _vecabs2(v):
+def _vecnorm2(v):
     """Computes vec.(vec.conj)"""
     out = 0.
     for i in range(len(v)):
         out = out + v[i].real**2 + v[i].imag**2
     return out
 
+_vecabs2 = _vecnorm2
+
 @njit([NCDTYPE(NCDTYPE[:]),NFDTYPE(NFDTYPE[:])], cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
 def _vnorm2(v):
     """Computes vec.vec"""
+    assert len(v) == 3
     return v[0]*v[0] + v[1]*v[1] + v[2]*v[2]
 
 @njit(CROSS_DECL, cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)        
 def _cross(v1,v2,v3):
     """performs vector cross product"""
+    assert len(v1) == 3
     v30 = v1[1] * v2[2] - v1[2] * v2[1]
     v31 = v1[2] * v2[0] - v1[0] * v2[2]
     v32 = v1[0] * v2[1] - v1[1] * v2[0]
@@ -822,21 +827,12 @@ def _dotvv4(a, b, out):
     out2 = np.conj(a[2]) * b[2] 
     out3 = np.conj(a[3]) * b[3]
     out[0] = out0+ out1 + out2 + out3
-
-
-# @njit(DOTDM_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-# def _dotdm4(a, b, out):
-#     for i in range(len(a)):
-        
-#         a0 = a[i,0]*a[0]
-#         a1 = a[i,1]*a[1]
-#         a2 = a[i,2]*a[2]
-#         a3 = a[i,3]*a[3] 
-        
-#         out[i,0] = a0
-#         out[i,1] = a1
-#         out[i,2] = a2
-#         out[i,3] = a3
+    
+@njit(DOTVV_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def _dotvv(a, b, out):
+    out[0] = 0.
+    for i in range(len(a)):
+        out[0] += np.conj(a[i]) * b[i] 
 
     
 @njit(DOTMD_DECL, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    

@@ -1,5 +1,33 @@
 """
 Numba optimized linear algebra functions for 4x4, 3x3 and 2x2 complex or real matrices.
+
+If the function inside this module is named exactly as in the numpy or numpy.linalg
+namespaces, then it should behave exactly the same, or it gains additional features
+like broadcasting or having the option to specify the output array argument.
+
+An example of this is np.linalg.inv, which does not support out argument, whereas
+dtmm2.linalg.inv cab be called with out argument in case we work with 4x4 matrices
+
+>>> a = np.random.randn(512,512,4,4)
+>>> out = np.empty_like(a)
+>>> dtmm2.linalg.inv(a, out = out)
+
+We cen utilize different axes. To compute invers in the first two axes, and put
+ the result in the last two axes do:
+     
+>>> a = np.random.randn(4,4,512,512)
+>>> dtmm2.linalg.inv(a, axes = [(0,1),(2,3)])
+
+Main functions of this module are:
+    
+* :func:`.inv` equivalent to np.inv
+* :func:`.cross` equivalent to np.cross
+* :func:`.vecdot` equivalent to np.vecdot
+* :func:`.vecnorm` gufunc for norm of the vector.
+* :func:`.vecnorm2` gufunc for norm squared of the vector.
+* :func:`.matmul` equivalent to np.matmul
+* :func:`.tensor_eig` eigenvalue solver for 3x3 matrices 
+
 """
 
 from dtmm2._linalg import DOTMV_DECL, DOTMM_DECL, DOTMD_DECL, DOTVV_DECL ,DOTMDM_DECL, INV_DECL, EIG_DECL, \
@@ -9,47 +37,19 @@ from dtmm2._linalg import DOTMV_DECL, DOTMM_DECL, DOTMD_DECL, DOTVV_DECL ,DOTMDM
 from dtmm2._linalg import _cross, _eigvec0, _eigvec1, _sort_eigvec, _inv2x2,_inv4x4, _dotmm4,_dotmm64,_dotmm,_dotmd,\
     _dotmd4, _dotmm3, _dotmm2, _dotmd2, _dotr2m, _dotmv4, _dotmv3, _dotmv24, _dotmv2,_dotmv,\
         _dotmf2, _dotmf4, _dotmdmf2, _dotmdmf4, _vnorm2, _dotvv4, _dotvv3, _dotvv2,_dotmv64,\
-        _multiply,_mask_array,_unmask_array
+        _mask_array, _dotvv,_vecnorm2
 
 
 import numpy as np
 
-from typing import Callable, TypeVar, ParamSpec
-
-P = ParamSpec("P")
-T = TypeVar("T")
-
-def copy_doctstring(wrapper: Callable[P, T]):
-    """An implementation of functools.wraps."""
-
-    def decorator(func: Callable) -> Callable[P, T]:
-        if func.__doc__ :
-            func.__doc__ =  func.__doc__ +"\n"+ wrapper.__doc__
-        else:
-            func.__doc__ =  wrapper.__doc__
-        return func
-
-    return decorator
-
-def mask_array(a,mask, out = None):
+def mask_array(a,mask, **kwargs):
+    out = kwargs.get("out")
     if out is None:
-        out = np.empty(a.shape[0:-2] + (mask.sum(),), CDTYPE) 
-    if out is None:
-        return _mask_array(a,mask,out)  
+        return a[...,mask]
     else:
-        return _mask_array(a,mask,out,out)               
+        return _mask_array(a,mask,out,**kwargs)               
    
-def unmask_array(a,mask, out = None):
-    if out is None:
-        return _unmask_array(a,mask) 
-    else:
-        return _unmask_array(a,mask,out) 
-
-@guvectorize(CROSS_DECL,"(n),(n)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def cross(a,b,out):
-    """A direct replacement for np.cross function"""
-    assert a.shape[0] == 3
-    _cross(a,b, out)
+from dtmm2._linalg import unmask_array
 
 #--------- Eigenvalue functions
 
@@ -61,6 +61,8 @@ def _tensor_eig(tensor, is_real, eig,vec):
     
     Input array is overwritten.
     """
+    if len(tensor) != 3:
+        raise ValueError("Invalid input array shape")
     
     #if norm of the offdiagonal elements is smaller than this, treat the
     #tensor as a diagonal tensor. This improves handling of real diagonal epsilon 
@@ -156,10 +158,12 @@ def sort_eigvec(e,v, eigval,eigvec):
     """Sorts eigenvalues and eigenvectors.
     Eigenvalues are sorted so that e[2] is the most distinct (extraordinary).
     """
+    if len(e) != 3:
+        raise ValueError("Invalid input array shape")
     v = v.transpose()
     _sort_eigvec(e,v,eigval,eigvec.transpose())    
     
-def eig(matrix,overwrite_x = False):
+def eig3(matrix,overwrite_x = False):
     """Computes eigenvalues and eigenvectors of 3x3 matrix using numpy.linalg.eig.
     Eigenvalues are sorted so that eig[2] is the most distinct (extraordinary).
 
@@ -256,37 +260,31 @@ def tensor_eig(tensor, overwrite_x = False):
 @guvectorize(INV_DECL, '(m,m)->(m,m)', target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)   
 def inv4x4(src,dst):
     """inverse 4x4 matrix, dst can be src for inplace transform"""
-    assert src.shape[0]==4
+    if src.shape[0]!=4:
+        raise ValueError("Invalid input array shape")
     _inv4x4(src,dst)
     
 @guvectorize(INV_DECL, '(m,m)->(m,m)', target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)   
 def inv2x2(src, dst):
     """Inverse of a 2x2 matrix
     """
-    assert src.shape[0]==2
+    if src.shape[0]!=2:
+        raise ValueError("Invalid input array shape")
     _inv2x2(src,dst)
 
-@guvectorize(INV_DECL, '(n,n)->(n,n)', target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def inv_numba(mat, out):
+@guvectorize(INV_DECL, '(m,m)->(m,m)', target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)       
+def inv(mat, out):
     """numba gufunc version of np.linalg.inv"""
-    inv = np.linalg.inv(mat)
-    out[...] = inv
-    
-@copy_doctstring(np.linalg.inv)
-def inv(mat, **kwargs):
-    """A direct replacement for numpy's np.linalg.inv
-    """
-    mat = np.asarray(mat)
-
-    if mat.shape[-2:] == (2,2):
-        return inv2x2(mat, **kwargs)
-    elif mat.shape[-2:] == (4,4):
-        return inv4x4(mat, **kwargs)
+    if mat.shape[-1] == 2:
+        _inv2x2(mat,out)
+    elif mat.shape[-1] == 4:
+        _inv4x4(mat,out) 
     else:
-        return inv_numba(mat,**kwargs)
+        out[:,:] = np.linalg.inv(mat)
+
+
 
 #--------- dotmm functions
-
            
 @guvectorize(DOTMM_DECL, "(m,n),(n,n)->(m,n)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
 def dotmm64(a,b,out):
@@ -308,11 +306,9 @@ def dotmm2(a,b,out):
     assert a.shape[1] == 2
     _dotmm2(a,b,out)  
 
-import numba as nb
-
 @guvectorize(DOTMM_DECL, "(n,m),(m,k)->(n,k)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-def dotmm(a,b,out):
-    """Returns matrix multiplication of two matrices. See also matmul"""
+def matmul(a,b,out):
+    """Returns matrix multiplication of two matrices"""
     if b.shape == (2,2) and a.shape == (2,2):
         _dotmm2(a,b,out)
     elif b.shape == (3,3) and a.shape == (3,3):
@@ -323,6 +319,11 @@ def dotmm(a,b,out):
         _dotmm64(a,b,out)   
     else:
         _dotmm(a,b,out) 
+        
+@guvectorize(DOTMM_DECL, "(n,m),(m,k)->(n,k)", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def dotmm(a,b,out):
+    """Returns matrix multiplication of two matrices."""
+    _dotmm(a,b,out) 
 
 #--------- dotmd functions      
   
@@ -345,9 +346,9 @@ def dotmd(a,b,out):
     else:
         _dotmd(a,b,out)
 
-@vectorize(MSS_DECL,  target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)            
-def multiply(a,b):
-    return _multiply(a,b)
+# @vectorize(MSS_DECL,  target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)            
+# def multiply(a,b):
+#     return _multiply(a,b)
         
 
 #--------- dotmdm functions    
@@ -387,12 +388,10 @@ def dotmdm(a,d,b,out):
     else:
         _dotmm(out,b,out)
     
-
 @guvectorize([(NFDTYPE[:],NCDTYPE[:,:],NCDTYPE[:,:])],"(k),(n,n)->(n,n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH) 
 def dotr2m(r,a,out):
     assert len(r) == 2
     return _dotr2m(r,a,out)
-
 
 #--------- dotmv functions    
 
@@ -424,7 +423,11 @@ def dotmv2(a, b, out):
     _dotmv2(a,b,out)
     
 @guvectorize(DOTMV_DECL,"(n,m),(m)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def dotmv(a,b,out):
+def matvec(a,b,out):
+    """Matrix-vector dot product of two arrays. 
+    
+    A direct replacement for np.matvec function.
+    """
     if a.shape == (6,4):
         _dotmv64(a,b,out)
     elif a.shape == (4,4):
@@ -438,7 +441,20 @@ def dotmv(a,b,out):
     else:
         _dotmv(a,b,out)
         
-    
+dotmv = matvec
+
+@guvectorize(DOTMV_DECL,"(m,n),(o)->(m)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def field_transfer(M,f,out):
+    """Computes matvec product of the trasnfer matrix and the field vector."""
+    if len(f) not in (4,6):
+        raise ValueError("Invalid field vector")
+    if M.shape == (6,4):
+        _dotmv64(M,f[1:5],out)
+    elif M.shape == (4,4):
+        _dotmv4(M,f,out)
+    else:
+        raise ValueError("Invalid trasnfer matrix")
+
 
 #--------- dotvv functions    
 
@@ -458,222 +474,220 @@ def dotvv4(a, b, out):
     _dotvv4(a,b,out)
 
 @guvectorize(DOTVV_DECL, "(n),(n)->()", target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
-def dotvv_numba(a,b,out):
-    tmp = 0.
-    for i in range(a.shape[0]):
-        tmp += a[i] *b[i]
-    out[0] = tmp
-    
-def dotvv(a,b,out = None):
-    """Scalar product of two vectors"""
-    a = np.asarray(a)
-    if a.shape[-1]== 2:
-        return dotvv2(a, b, out)
-    elif a.shape[-1]== 3:
-        return dotvv3(a, b, out)    
-    elif a.shape[-1]== 4:
-        return dotvv4(a, b,out)   
-    else:
-        return dotvv_numba(a, b,out)
+def vecdot(a,b,out):
+    _dotvv(a, b,out) 
 
-#--------- dotmf functions    
+dotvv = vecdot
 
-@guvectorize([(NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:])],"(m,k,n,n),(n,m,k)->(n,m,k)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _dotmf(a, b, out):
-    """dotmf(a, b)
+@guvectorize([(NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NFDTYPE[:])],"(n)->()",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def vecnorm2(a,out):
+    """Computes square of the vector norm"""
+    out[0] = _vecnorm2(a)
     
-Computes a dot product of an array of 4x4 (or 2x2) matrix with 
-a field array or an E-array (in case of 2x2 matrices).
-"""
-    if b.shape[0] == 2:
-        _dotmf2(a, b, out)
-    else:
-        assert b.shape[0] >= 4 #make sure it is not smaller than 4
-        _dotmf4(a, b, out)
+@guvectorize([(NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NFDTYPE[:])],"(n)->()",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)    
+def vecnorm(a,out):
+    """Computes vector norm. Equivalent to np.linalg.vector_norm called witg 
+    the default 'ord' argument."""
+    out[0] = _vecnorm2(a)**0.5
 
-def dotmf(a,b, out = None):
-    """dotmf(a, b)
+@guvectorize(CROSS_DECL,"(n),(n)->(n)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+def cross(a,b,out):
+    """A direct replacement for np.cross function"""
+    if a.shape[0]!=3:
+        raise ValueError("Invalid input array shape")
+    _cross(a,b, out)
+
+
+# #--------- dotmf functions    
+
+# @guvectorize([(NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:])],"(m,k,n,n),(n,m,k)->(n,m,k)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+# def _dotmf(a, b, out):
+#     """dotmf(a, b)
     
-Computes a dot product of an array of 4x4 (or 2x2) matrix with 
-a field array or an E-array (in case of 2x2 matrices).
-"""
-    try:
-        return _dotmf(a, b, out)
-    except:
-        a = np.asarray(a)
-        b = np.asarray(b)
-        a = broadcast_m(a, b)  
-        return _dotmf(a, b, out)
+# Computes a dot product of an array of 4x4 (or 2x2) matrix with 
+# a field array or an E-array (in case of 2x2 matrices).
+# """
+#     if b.shape[0] == 2:
+#         _dotmf2(a, b, out)
+#     else:
+#         assert b.shape[0] >= 4 #make sure it is not smaller than 4
+#         _dotmf4(a, b, out)
+
+# def dotmf(a,b, out = None):
+#     """dotmf(a, b)
+    
+# Computes a dot product of an array of 4x4 (or 2x2) matrix with 
+# a field array or an E-array (in case of 2x2 matrices).
+# """
+#     try:
+#         return _dotmf(a, b, out)
+#     except:
+#         a = np.asarray(a)
+#         b = np.asarray(b)
+#         a = broadcast_m(a, b)  
+#         return _dotmf(a, b, out)
        
-@guvectorize([(NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:])],"(m,k,n,n),(m,k,n),(m,k,n,n),(n,m,k)->(n,m,k)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def _dotmdmf(a, d,b,f, out):
-    if f.shape[0] == 2:
-        _dotmdmf2(a, d,b,f, out)
-    else:    
-        assert f.shape[0] >= 4 #make sure it is not smaller than 4
-        _dotmdmf4(a,d, b, f,out)
+# @guvectorize([(NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:,:],NCDTYPE[:,:,:],NCDTYPE[:,:,:])],"(m,k,n,n),(m,k,n),(m,k,n,n),(n,m,k)->(n,m,k)",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+# def _dotmdmf(a, d,b,f, out):
+#     if f.shape[0] == 2:
+#         _dotmdmf2(a, d,b,f, out)
+#     else:    
+#         assert f.shape[0] >= 4 #make sure it is not smaller than 4
+#         _dotmdmf4(a,d, b, f,out)
         
-def dotmdmf(a,d,b,f, out = None):
-    """dotmdmf(a, d, b, f)
+# def dotmdmf(a,d,b,f, out = None):
+#     """dotmdmf(a, d, b, f)
     
-Computes a dot product of an array of 4x4 (or 2x2) matrices, array of diagonal matrices, 
-another array of matrices and a field array or an E-array (in case of 2x2 matrices).
+# Computes a dot product of an array of 4x4 (or 2x2) matrices, array of diagonal matrices, 
+# another array of matrices and a field array or an E-array (in case of 2x2 matrices).
 
-Notes
------
-This is equivalent to
+# Notes
+# -----
+# This is equivalent to
 
->>> dotmf(dotmdm(a,d,b),f)
-"""
-    try:
-        return _dotmdmf(a, d,b,f, out)
-    except:
-        m = dotmdm(a,d,b)
-        return dotmf(m,f, out)
-    
-@copy_doctstring(np.matmul) 
-def matmul(a,b,*args,**kwargs):
-    """A direct replacement for np.matmul function"""
-    a,b = np.asarray(a), np.asarray(b)
-    if a.ndim == 2 and b.ndim == 1:
-        return dotmv(a,b,*args,**kwargs)
-    elif a.ndim > 1 and b.ndim > 1:
-        return dotmm(a,b,*args,**kwargs)
-    else:    
-        # no optimal version fo other combinations, so return numpy's implementation
-        return np.matmul(a,b,*args,**kwargs)
-
-def bdotmm(m1,m2):
-    
-    new_shape = m1.shape[:-4] + (m1.shape[-4] * m1.shape[-2], m1.shape[-3] * m1.shape[-1])
-    _m1 = np.moveaxis(m1,-2,-3).reshape(new_shape)
-    _m2 = np.moveaxis(m2,-2,-3).reshape(new_shape)
-    
-    new_shape = m1.shape[:-4] + (m1.shape[-4], m1.shape[-2], m1.shape[-3], m1.shape[-1])
-    out = np.matmul(_m1,_m2).reshape(new_shape)
-    return np.moveaxis(out,-2,-3)
-
-def _bdotmm_ref(m1,m2, out = None):
-    """same as bdotmm, but slower, for testing"""
-    m1,m2 = np.broadcast_arrays(m1,m2)
-    if out is None:
-        out = np.zeros(m1.shape, CDTYPE)
-    else:
-        out[...] = 0.
-    n = m1.shape[-3] 
-    assert n == m1.shape[-4]
-    for i in range(n):
-        for j in range(n):
-            for k in range(n):
-                out[...,i,j,:,:] += dotmm(m1[...,i,k,:,:],m2[...,k,j,:,:])
-    return out
-
-
-def bdotmd(m1,m2, out = None):
-    """Performs a dot product of two nxn block matrices of blocks 4x4 or 2x2.
-    The second matrix is block diagonal matrix of shape nx4x4 or nx2x2,
-    The first matrix must be of shape nxnx4x4 or nxnx2x2 that describe two mxm matrices
-    (m = 4*n or m = 2*n) of blocks of size 4x4 or 2x2.
-    """
-    if out is None:
-        out = np.empty(shape = m1.shape, dtype = CDTYPE)
-
-    for j in range(m1.shape[-3]):
-        dotmm(m1[j],m2,out[j])
-    return out
-
-def _bdotmd_ref(m1,d):
-    """same as bdotmd, but slower, for testing"""
-    out = np.zeros_like(m1)
-    for i in range(m1.shape[0]):
-        for k in range(m1.shape[0]):
-            out[i,k] +=  np.dot(m1[i,k],d[k])
-    return out
-
-
-def bdotdm(m1,m2, out = None):
-    """Performs a dot product of two nxn block matrices of blocks 4x4 or 2x2.
-    The first matrix is block diagonal matrix of shape nx4x4 or nx2x2,
-    The second matrix must be of shape nxnx4x4 or nxnx2x2 that describe two mxm matrices
-    (m = 4*n or m = 2*n) of blocks of size 4x4 or 2x2.
-    """
-    assert m2 is not out
-    if out is None:
-        out = np.empty(shape = m2.shape, dtype = CDTYPE)
-
-    for j in range(m2.shape[-3]):
-        dotmm(m1,m2[:,j],out[:,j])
-    return out
-
-def _bdotdm_ref(d,m):
-    """Same as bdotdm, but slower, for testing"""
-    out = np.zeros_like(m)
-    for j in range(m.shape[0]):
-        for k in range(m.shape[0]):
-            out[k,j] +=  np.dot(d[k],m[k,j])
-    return out
-
-@guvectorize([(NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NCDTYPE[:])],"(n)->()",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
-def vnorm2(a,out):
-    out[0] = _vnorm2(a)
+# >>> dotmf(dotmdm(a,d,b),f)
+# """
+#     try:
+#         return _dotmdmf(a, d,b,f, out)
+#     except:
+#         m = dotmdm(a,d,b)
+#         return dotmf(m,f, out)
     
 
-def multi_dot_old(arrays,  axis = 0, reverse = False):
-    """Computes dot product of multiple 2x2 or 4x4 matrices. If reverse is 
-    specified, it is performed in reversed order. Axis defines the axis over 
-    which matrices are multiplied."""
-    out = None
-    if axis != 0:
-        arrays = np.asarray(arrays)
-        indices = range(arrays.shape[axis])
-        #arrays = np.rollaxis(arrays, axis)
-        arrays = np.moveaxis(arrays, axis, 0)
-    else:
-        indices = range(len(arrays))
-    if reverse == True:
-        indices = reversed(indices)
-    for i in indices:
-        if out is None:
-            out = np.asarray(arrays[i]).copy()
-        else:
-            b = np.broadcast(out, arrays[i])
-            if b.shape == out.shape:
-                out = dotmm(out, arrays[i], out = out)
-            else:
-                out = dotmm(out, arrays[i])
-    return out
-
-def multi_dot(arrays,  axis = 0, reverse = None, transfer = "backward"):
-    """Computes dot product of multiple 2x2 or 4x4 matrices. If reverse is 
-    specified, it is performed in reversed order. Axis defines the axis over 
-    which matrices are multiplied."""
-    if reverse is not None:
-        deprecation("reverse is deprecated, use transfer argument instead")
-    if transfer not in ("backward", "forward"):
-        raise ValueError("Invalid transfer direction")
+# def bdotmm(m1,m2):
     
-    out = None
-    if axis != 0:
-        arrays = np.asarray(arrays)
-        arrays = np.moveaxis(arrays, axis, 0)
-    if reverse == True:
-        arrays = reversed(arrays)
+#     new_shape = m1.shape[:-4] + (m1.shape[-4] * m1.shape[-2], m1.shape[-3] * m1.shape[-1])
+#     _m1 = np.moveaxis(m1,-2,-3).reshape(new_shape)
+#     _m2 = np.moveaxis(m2,-2,-3).reshape(new_shape)
+    
+#     new_shape = m1.shape[:-4] + (m1.shape[-4], m1.shape[-2], m1.shape[-3], m1.shape[-1])
+#     out = np.matmul(_m1,_m2).reshape(new_shape)
+#     return np.moveaxis(out,-2,-3)
+
+# def _bdotmm_ref(m1,m2, out = None):
+#     """same as bdotmm, but slower, for testing"""
+#     m1,m2 = np.broadcast_arrays(m1,m2)
+#     if out is None:
+#         out = np.zeros(m1.shape, CDTYPE)
+#     else:
+#         out[...] = 0.
+#     n = m1.shape[-3] 
+#     assert n == m1.shape[-4]
+#     for i in range(n):
+#         for j in range(n):
+#             for k in range(n):
+#                 out[...,i,j,:,:] += dotmm(m1[...,i,k,:,:],m2[...,k,j,:,:])
+#     return out
+
+
+# def bdotmd(m1,m2, out = None):
+#     """Performs a dot product of two nxn block matrices of blocks 4x4 or 2x2.
+#     The second matrix is block diagonal matrix of shape nx4x4 or nx2x2,
+#     The first matrix must be of shape nxnx4x4 or nxnx2x2 that describe two mxm matrices
+#     (m = 4*n or m = 2*n) of blocks of size 4x4 or 2x2.
+#     """
+#     if out is None:
+#         out = np.empty(shape = m1.shape, dtype = CDTYPE)
+
+#     for j in range(m1.shape[-3]):
+#         dotmm(m1[j],m2,out[j])
+#     return out
+
+# def _bdotmd_ref(m1,d):
+#     """same as bdotmd, but slower, for testing"""
+#     out = np.zeros_like(m1)
+#     for i in range(m1.shape[0]):
+#         for k in range(m1.shape[0]):
+#             out[i,k] +=  np.dot(m1[i,k],d[k])
+#     return out
+
+
+# def bdotdm(m1,m2, out = None):
+#     """Performs a dot product of two nxn block matrices of blocks 4x4 or 2x2.
+#     The first matrix is block diagonal matrix of shape nx4x4 or nx2x2,
+#     The second matrix must be of shape nxnx4x4 or nxnx2x2 that describe two mxm matrices
+#     (m = 4*n or m = 2*n) of blocks of size 4x4 or 2x2.
+#     """
+#     assert m2 is not out
+#     if out is None:
+#         out = np.empty(shape = m2.shape, dtype = CDTYPE)
+
+#     for j in range(m2.shape[-3]):
+#         dotmm(m1,m2[:,j],out[:,j])
+#     return out
+
+# def _bdotdm_ref(d,m):
+#     """Same as bdotdm, but slower, for testing"""
+#     out = np.zeros_like(m)
+#     for j in range(m.shape[0]):
+#         for k in range(m.shape[0]):
+#             out[k,j] +=  np.dot(d[k],m[k,j])
+#     return out
+
+# @guvectorize([(NFDTYPE[:],NFDTYPE[:]),(NCDTYPE[:],NCDTYPE[:])],"(n)->()",target = NUMBA_TARGET, cache = NUMBA_CACHE, fastmath = NUMBA_FASTMATH)
+# def vnorm2(a,out):
+#     out[0] = _vnorm2(a)
+    
+
+# def multi_dot_old(arrays,  axis = 0, reverse = False):
+#     """Computes dot product of multiple 2x2 or 4x4 matrices. If reverse is 
+#     specified, it is performed in reversed order. Axis defines the axis over 
+#     which matrices are multiplied."""
+#     out = None
+#     if axis != 0:
+#         arrays = np.asarray(arrays)
+#         indices = range(arrays.shape[axis])
+#         #arrays = np.rollaxis(arrays, axis)
+#         arrays = np.moveaxis(arrays, axis, 0)
+#     else:
+#         indices = range(len(arrays))
+#     if reverse == True:
+#         indices = reversed(indices)
+#     for i in indices:
+#         if out is None:
+#             out = np.asarray(arrays[i]).copy()
+#         else:
+#             b = np.broadcast(out, arrays[i])
+#             if b.shape == out.shape:
+#                 out = dotmm(out, arrays[i], out = out)
+#             else:
+#                 out = dotmm(out, arrays[i])
+#     return out
+
+# def multi_dot(arrays,  axis = 0, reverse = None, transfer = "backward"):
+#     """Computes dot product of multiple 2x2 or 4x4 matrices. If reverse is 
+#     specified, it is performed in reversed order. Axis defines the axis over 
+#     which matrices are multiplied."""
+#     if reverse is not None:
+#         deprecation("reverse is deprecated, use transfer argument instead")
+#     if transfer not in ("backward", "forward"):
+#         raise ValueError("Invalid transfer direction")
+    
+#     out = None
+#     if axis != 0:
+#         arrays = np.asarray(arrays)
+#         arrays = np.moveaxis(arrays, axis, 0)
+#     if reverse == True:
+#         arrays = reversed(arrays)
         
-    for a in arrays:
-        if out is None:
-            out = a.copy()
-        else:
-            b = np.broadcast(out, a)
-            if b.shape == out.shape:
-                _out = out 
-            else:
-                _out = None
-            if transfer == "backward":
-                out = dotmm(out, a, out = _out)
-            else:
-                out = dotmm(a,out, out = _out)
+#     for a in arrays:
+#         if out is None:
+#             out = a.copy()
+#         else:
+#             b = np.broadcast(out, a)
+#             if b.shape == out.shape:
+#                 _out = out 
+#             else:
+#                 _out = None
+#             if transfer == "backward":
+#                 out = dotmm(out, a, out = _out)
+#             else:
+#                 out = dotmm(a,out, out = _out)
                     
-    return out
+#     return out
+
+    
+    
 
 def dotchi2v(a, v):
     t2 = np.asarray(a, FDTYPE)
@@ -697,17 +711,17 @@ def dotchi2v(a, v):
     out[...,:,2] += t2[...,:,2]*v[...,None,2]
     return out  
 
-def broadcast_m(m, field):
-    """Broadcasts matrix m to match field spatial indices (the last two axes) so
-    that it can be used in dot functions."""
-    shape = m.shape[:-4]+ field.shape[-2:] + m.shape[-2:]
-    return np.broadcast_to(m, shape)
+# def broadcast_m(m, field):
+#     """Broadcasts matrix m to match field spatial indices (the last two axes) so
+#     that it can be used in dot functions."""
+#     shape = m.shape[:-4]+ field.shape[-2:] + m.shape[-2:]
+#     return np.broadcast_to(m, shape)
 
-def broadcast_d(d, field):
-    """Broadcasts diagonal matrix d to match field spatial indices (the last two axes) so
-    that it can be used in dot functions."""
-    shape = d.shape[:-3]+ field.shape[-2:] + d.shape[-1:]
-    return np.broadcast_to(d, shape)
+# def broadcast_d(d, field):
+#     """Broadcasts diagonal matrix d to match field spatial indices (the last two axes) so
+#     that it can be used in dot functions."""
+#     shape = d.shape[:-3]+ field.shape[-2:] + d.shape[-1:]
+#     return np.broadcast_to(d, shape)
     
-__all__ = ["inv","cross", "dotmm","dotmf","dotmv","dotmdm","dotmd","multi_dot","eig","tensor_eig","matmul","dotvv","vnorm2"]
+__all__ = ["inv","cross","matmul","matvec","tensor_eig","vecdot","vecnorm","vecnorm2"]
 
