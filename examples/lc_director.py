@@ -5,7 +5,8 @@ top-left / top-right corner by a 90 deg wall when pulled into the bulk). top="wa
 defect: on the top surface it is the "+1/2 point" (boojum) of Fig. 1e; in the bulk, where the winding is
 measured all the way round, the same defect has winding -1/2 (the only half-integer the boundaries allow)."""
 import functools
-import numpy as np, scipy.sparse as sp
+import numpy as np
+import scipy.sparse as sp
 from scipy.sparse.linalg import splu
 
 H, CORNERS = np.pi / 2, [(0.0, 1.0), (1.0, 1.0)]
@@ -28,8 +29,6 @@ def director_angle(top="air", defects=None, N=81, Nx=None, defect=None, iters=No
     """X, Z, theta. air: defects=[(x1,z1),(x2,z2)] (+1/4 each, tied to TL / TR corner); water: [(x,z)] (1/2).
     Old calls also work: top="homeotropic" -> "air", top="free" -> "water" (now with a planar water
     surface), defect=(k, (x, z)) -> defects=[(x, z)]; `iters` is ignored (the solve is direct)."""
-    if isinstance(top, (int, np.integer)) and not isinstance(top, bool):   # old positional order: N first
-        top, N = (defects or "free"), top; defects = None
     top = {"homeotropic": "air", "free": "water"}.get(top, top)
     if defect is not None: defects = [defect[1]]
     # a defect exactly on a wall would put its branch cut along that wall; keep it a hair inside instead
