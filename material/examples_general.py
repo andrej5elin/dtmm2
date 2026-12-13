@@ -13,6 +13,8 @@ from lcmaterials import LCMaterial, list_presets
 from pillar_cell import Anchoring, PillarCell
 
 warnings.filterwarnings("ignore", message="pixelsize")  # coarse quick-look exports below
+# harmless: dtmm stores effective-layer angles in a complex array (imaginary part 0)
+warnings.filterwarnings("ignore", category=getattr(np, "exceptions", np).ComplexWarning, module=r"dtmm\.")
 print("presets:", list_presets())
 
 # --- 1. a liquid crystal imported from a file --------------------------------
@@ -79,39 +81,17 @@ out = cell.to_optical_data(wavelength=550, nz=20, pixelsize=250,
                            region=(p[0] - 35, p[0] + 35, p[1] - 35, p[1] + 35))
 print("\nexport for dtmm:", out.shape, "pixels of", out.pixelsize, "nm;", out.layers)
 
-def iso_field_matrix(tmm, n):
-    """Field matrix of an isotropic medium (normal incidence), whichever way
-    the installed dtmm2 version provides it."""
-    if hasattr(tmm, "f_iso"):
-        return tmm.f_iso(n=n)
-    epsv = np.array([n * n] * 3, dtype=complex)
-    epsa = np.zeros(3)
-    if hasattr(tmm, "fmat"):
-        return tmm.fmat(0.0, 0.0, epsv, epsa)
-    if hasattr(tmm, "alphaf"):
-        return tmm.alphaf(0.0, 0.0, epsv, epsa)[1]
-    raise AttributeError("dtmm2.tmm has none of f_iso / fmat / alphaf")
-
-
-try:  # dtmm2: 1D transfer matrices of one pixel column
+try:  # dtmm2: one pixel column through dtmm2's own transfer matrices
     import dtmm2
     import dtmm2.tmm as tmm
     print("\nusing dtmm2 from", dtmm2.__file__)
-    (d, epsv, epsa), o = cell.column_block(10, 10, 550, nz=20)
-    try:
-        kd = 2 * np.pi / 550 * d * o.pixelsize
-        fin = iso_field_matrix(tmm, o.nin)
-        fvin = tmm.E2fvec(np.array([1, 0], complex), fin, mode=+1)
-        f0 = fvin.copy()
-        tmm.transfer(fvin, kd, epsv, epsa, nin=o.nin, nout=o.nout, method="4x4")
-        print("dtmm2 column reflectance:", float(-tmm.poynting(fvin - f0) / tmm.poynting(f0)))
-    except (AttributeError, TypeError) as e:
-        # a dtmm2 version with a different tmm API: report it and use the
-        # built-in Berreman solver on the same data instead
-        print(f"this dtmm2 version has a different tmm API ({e}); built-in solver instead:")
-        from pillar_cell import berreman_rt, epsa_to_tensor
-        _, r, _ = berreman_rt(epsa_to_tensor(epsv, epsa), d * o.pixelsize, 550, o.nin, o.nout)
-        print("built-in column reflectance:", float(np.sum(abs(r @ np.array([1, 0])) ** 2)))
+    if hasattr(tmm, "scattering_matrix"):  # develop-branch API
+        r2 = cell.column_response_dtmm2(10, 10, 550, polarizer=0, analyzer=None)
+        r1 = cell.column_response(10, 10, 550, polarizer=0, analyzer=None)
+        print(f"dtmm2 column reflectance: {r2['R']:.6f}   (built-in: {r1['R']:.6f})")
+    else:
+        api = [n for n in dir(tmm) if not n.startswith("_") and callable(getattr(tmm, n))]
+        print("dtmm2.tmm without the develop-branch API; functions:", ", ".join(api))
 except ImportError:
     print("\n(dtmm2 not found)")
 

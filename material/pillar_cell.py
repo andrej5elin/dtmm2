@@ -1351,6 +1351,65 @@ class PillarCell:
             R, T = abs(A @ Er) ** 2, flux * abs(A @ Et) ** 2
         return dict(R=float(R), T=float(T), r=r, t=t)
 
+    def column_response_dtmm2(self, ix: int, iy: int, wavelength: Optional[float] = None,
+                              nz: Optional[int] = None, polarizer: float = 0.0,
+                              analyzer: Optional[float] = 90.0, **kw):
+        """Same as column_response(), but computed with dtmm2's own transfer
+        matrices (dtmm2 develop-branch API: cover_matrix, transfer_matrix,
+        multiply_matrices, system_matrix, scattering_matrix).
+
+        The scattering-matrix coefficients are converted to Jones matrices of
+        the actual Ex, Ey field components, so the result does not depend on
+        dtmm2's sign / normalisation settings, which are restored afterwards.
+        Returns dict(R, T, r, t) as column_response().
+        """
+        import dtmm2.tmm as tmm
+        need = ("cover_matrix", "transfer_matrix", "multiply_matrices", "system_matrix",
+                "scattering_matrix", "asmat")
+        missing = [f for f in need if not hasattr(tmm, f)]
+        if missing:
+            raise ImportError(f"dtmm2.tmm lacks {missing}: this needs the dtmm2 develop-branch API")
+        wavelength, nz = _cfg("wavelength", wavelength), _cfg("column_nz", nz)
+        kw.setdefault("substrate_layer", 0.0)
+        kw.setdefault("light_from", _cfg("light_from"))
+        (d, ev, ea), out = self.column_block(ix, iy, wavelength, nz, **kw)
+        n_far = (self.substrate_material if kw["light_from"] == "top" else self.top_material).n(wavelength)
+        if kw["substrate_layer"] > 0:
+            n_far = out.nout
+        old = (tmm.get_tmm_direction(), tmm.get_tmm_flavor())
+        try:
+            tmm.set_tmm_direction("->")
+            tmm.set_tmm_flavor("m")
+            kd = 2 * np.pi / wavelength * d * out.pixelsize
+            Ms = tmm.transfer_matrix(kd, beta=0.0, phi=0.0, epsilon=ev, angles=ea)
+            M = tmm.multiply_matrices(list(Ms))          # first layer = input side
+            Fi = tmm.cover_matrix(beta=0.0, phi=0.0, n=out.nin)
+            Ff = tmm.cover_matrix(beta=0.0, phi=0.0, n=n_far)
+            S = tmm.scattering_matrix(tmm.system_matrix(Fi=Fi, M=M, Ff=Ff))
+            r_a, t_a = tmm.asmat(S, "r+"), tmm.asmat(S, "t+")
+        finally:
+            tmm.set_tmm_direction(old[0])
+            tmm.set_tmm_flavor(old[1])
+        # amplitudes -> Ex, Ey (rows 0 and 2 of the field matrix; columns p+, p-, s+, s-)
+        Ein = Fi[np.ix_([0, 2], [0, 2])]
+        Eref = Fi[np.ix_([0, 2], [1, 3])]
+        Etr = Ff[np.ix_([0, 2], [0, 2])]
+        r = Eref @ r_a @ np.linalg.inv(Ein)
+        t = Etr @ t_a @ np.linalg.inv(Ein)
+        flux = float(np.real(n_far) / out.nin)
+        P = np.array([np.cos(np.deg2rad(polarizer)), np.sin(np.deg2rad(polarizer))])
+        if out.frame.startswith("rotated"):
+            P[1] *= -1
+        Et, Er = t @ P, r @ P
+        if analyzer is None:
+            R, T = np.sum(abs(Er) ** 2), flux * np.sum(abs(Et) ** 2)
+        else:
+            A = np.array([np.cos(np.deg2rad(analyzer)), np.sin(np.deg2rad(analyzer))])
+            if out.frame.startswith("rotated"):
+                A[1] *= -1
+            R, T = abs(A @ Er) ** 2, flux * abs(A @ Et) ** 2
+        return dict(R=float(R), T=float(T), r=r, t=t)
+
     # ------------------------------------------------- quick POM image
     def pom_image(self, wavelengths=None, mode: Optional[str] = None,
                   polarizer: float = 0.0, analyzer: float = 90.0, nz: Optional[int] = None):

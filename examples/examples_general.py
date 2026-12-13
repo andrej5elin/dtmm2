@@ -13,6 +13,8 @@ from lcmaterials import LCMaterial, list_presets
 from pillar_cell import Anchoring, PillarCell
 
 warnings.filterwarnings("ignore", message="pixelsize")  # coarse quick-look exports below
+# harmless: dtmm stores effective-layer angles in a complex array (imaginary part 0)
+warnings.filterwarnings("ignore", category=getattr(np, "exceptions", np).ComplexWarning, module=r"dtmm\.")
 print("presets:", list_presets())
 
 # --- 1. a liquid crystal imported from a file --------------------------------
@@ -106,9 +108,11 @@ try:  # dtmm2: 1D transfer matrices of one pixel column
         tmm.transfer(fvin, kd, epsv, epsa, nin=o.nin, nout=o.nout, method="4x4")
         print("dtmm2 column reflectance:", float(-tmm.poynting(fvin - f0) / tmm.poynting(f0)))
     except (AttributeError, TypeError) as e:
-        # a dtmm2 version with a different tmm API: report it and use the
-        # built-in Berreman solver on the same data instead
+        # a dtmm2 version with a different tmm API: report it (with the list of
+        # functions it offers) and use the built-in Berreman solver instead
         print(f"this dtmm2 version has a different tmm API ({e}); built-in solver instead:")
+        api = [n for n in dir(tmm) if not n.startswith("_") and callable(getattr(tmm, n))]
+        print(f"dtmm2.tmm functions ({len(api)}):", ", ".join(api))
         from pillar_cell import berreman_rt, epsa_to_tensor
         _, r, _ = berreman_rt(epsa_to_tensor(epsv, epsa), d * o.pixelsize, 550, o.nin, o.nout)
         print("built-in column reflectance:", float(np.sum(abs(r @ np.array([1, 0])) ** 2)))
