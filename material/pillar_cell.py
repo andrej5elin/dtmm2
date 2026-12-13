@@ -23,7 +23,9 @@ Everything is substitutable:
 
 Model levels
 ------------
-1. In-plane (top-projection) director: 2D Landau-de Gennes Q-tensor relaxation
+1. In-plane (top-projection) director: by default relaxed at fixed defect
+   positions (Ansatz + smooth single-valued correction, so the dipole state is
+   kept exactly; relax_mode = "fixed"), or by free 2D Landau-de Gennes Q-tensor relaxation (relax_mode = "ldg")
    (F = s^4 - 2 s0^2 s^2 + 1/2 xi^2 |grad Q|^2 - H.Q) with strong anchoring on
    the pillar walls (radial for homeotropic walls, tangential for planar walls),
    an optional aligning field H from uniformly-planar surfaces, started from an
@@ -51,6 +53,10 @@ Model levels
    * pom_image(): fast Jones-calculus polarising-microscope image
      (reflection on the wafer or transmission).
 
+Configuration: every argument left as None (constructor fields and method
+arguments) takes its default from conf.py / material.ini, in the style of
+dtmm2.conf - see `conf.print_config()`, `conf.set_option(...)`.
+
 Units: lengths in um, wavelengths and dtmm pixel sizes in nm, angles in
 degrees in constructor arguments, radians internally.
 
@@ -73,7 +79,14 @@ import numpy as np
 from scipy import ndimage
 from scipy.optimize import minimize
 
-from lcmaterials import IsotropicMaterial, LCMaterial, get_lc, get_material, uniaxial_eigenvalues
+try:  # inside the package
+    from . import conf
+    from .lcmaterials import IsotropicMaterial, LCMaterial, get_lc, get_material, uniaxial_eigenvalues
+except ImportError:  # run as a script next to the files
+    import conf
+    from lcmaterials import IsotropicMaterial, LCMaterial, get_lc, get_material, uniaxial_eigenvalues
+
+_cfg = conf.get_default_config_option
 
 __all__ = ["PillarCell", "Anchoring", "OpticalExport", "IsotropicMaterial", "LCMaterial",
            "get_lc", "get_material", "berreman_rt", "epsa_to_tensor", "wrap",
@@ -173,17 +186,18 @@ class Anchoring:
     pretilt : degrees; for planar kinds the tilt out of the surface, for
               homeotropic the tilt away from the normal
     strength : dimensionless in-plane aligning strength of a uniformly planar
-               surface in the 2D model (0 = none)
+               surface in the 2D model (0 = none; None = conf anchoring_strength)
     """
 
     kind: str = "homeotropic"
     azimuth: float = 0.0
     pretilt: float = 0.0
-    strength: float = 0.02
+    strength: Optional[float] = None
 
     KINDS = ("homeotropic", "planar", "degenerate")
 
     def __post_init__(self):
+        self.strength = _cfg("anchoring_strength", self.strength)
         self.kind = self.kind.lower()
         aliases = {"vertical": "homeotropic", "uniform": "planar", "rubbed": "planar",
                    "planar_degenerate": "degenerate", "degenerate_planar": "degenerate"}
@@ -227,6 +241,24 @@ class OpticalExport:
     frame: str                  # coordinate frame of the arrays
     pixel_aspect: float = 1.0   # pixel height / width of the 2D grid
 
+    def merged(self):
+        """All blocks merged into one (thickness, epsv, epsa) tuple.
+
+        Works with every dtmm version: dtmm <= 0.6.x (PyPI) accepts only a
+        single block, newer versions (GitHub master) and dtmm2 accept both."""
+        n = sum(len(b[0]) for b in self.optical_data)
+        dt = np.result_type(*[b[1].dtype for b in self.optical_data])
+        d = np.concatenate([np.asarray(b[0], float) for b in self.optical_data])
+        epsv = np.empty((n,) + tuple(self.shape) + (3,), dt)
+        epsa = np.zeros((n,) + tuple(self.shape) + (3,))
+        i = 0
+        for t, ev, ea in self.optical_data:
+            k = len(t)
+            epsv[i:i + k] = np.broadcast_to(ev, (k,) + tuple(self.shape) + (3,))
+            epsa[i:i + k] = np.broadcast_to(ea, (k,) + tuple(self.shape) + (3,))
+            i += k
+        return d, epsv, epsa
+
     def to_image_frame(self, image):
         """Bring an (NY, NX, ...) image computed from the optical data back to
         the sample (top-view) frame."""
@@ -257,32 +289,39 @@ class PillarCell:
     """
 
     # geometry
-    pillar_diameter: float = 40.0
-    pillar_height: float = 30.0
-    pitch: float = 70.0
-    lattice: str = "hexagonal"
-    n_cols: int = 6
-    n_rows: int = 6
+    pillar_diameter: Optional[float] = None
+    pillar_height: Optional[float] = None
+    pitch: Optional[float] = None
+    lattice: Optional[str] = None
+    n_cols: Optional[int] = None
+    n_rows: Optional[int] = None
     positions: Optional[Any] = None
     cell_thickness: Optional[float] = None
     # materials
-    lc: Any = "5CB"
-    pillar_material: Any = "silicon"
-    substrate_material: Any = "silicon"
-    top_material: Any = "water"
+    lc: Any = None
+    pillar_material: Any = None
+    substrate_material: Any = None
+    top_material: Any = None
     # anchoring
-    pillar_anchoring: Any = "homeotropic"
-    bottom_anchoring: Any = "homeotropic"
-    top_anchoring: Any = "degenerate"
+    pillar_anchoring: Any = None
+    bottom_anchoring: Any = None
+    top_anchoring: Any = None
     # 2D model
-    s0: float = 0.75
+    s0: Optional[float] = None
     xi: Optional[float] = None
     grid_step: Optional[float] = None
     margin: Optional[float] = None
-    periodic: bool = False
+    periodic: Optional[bool] = None
     defect_distance: Optional[float] = None
 
     def __post_init__(self):
+        # every field left as None takes its default from conf (material.ini)
+        for name in ("pillar_diameter", "pillar_height", "pitch", "lattice", "n_cols", "n_rows",
+                     "lc", "pillar_material", "substrate_material", "top_material",
+                     "pillar_anchoring", "bottom_anchoring", "top_anchoring", "s0", "periodic"):
+            setattr(self, name, _cfg(name, getattr(self, name)))
+        self.image_range = _cfg("image_range")
+        self.taper = (_cfg("taper_inner"), _cfg("taper_outer"))
         if self.lattice not in ("hexagonal", "square", "custom"):
             raise ValueError("lattice must be 'hexagonal', 'square' or 'custom'")
         if self.positions is not None:
@@ -302,13 +341,13 @@ class PillarCell:
         if self.cell_thickness is None:
             self.cell_thickness = self.pillar_height
         if self.xi is None:
-            self.xi = self.pitch / 20.0
+            self.xi = self.pitch * _cfg("xi_fraction")
         if self.grid_step is None:
-            self.grid_step = self.xi / 1.5
+            self.grid_step = self.xi / _cfg("grid_factor")
         if self.margin is None:
-            self.margin = 0.0 if self.periodic else 0.5 * self.pitch
+            self.margin = 0.0 if self.periodic else _cfg("margin_fraction") * self.pitch
         if self.defect_distance is None:
-            self.defect_distance = self.radius + 0.3 * self.spacing
+            self.defect_distance = self.radius + _cfg("defect_gap_fraction") * self.spacing
         n = self.n_pillars
         self.theta = np.zeros(n)
         self.signature = np.ones(n, dtype=int)
@@ -517,10 +556,24 @@ class PillarCell:
     image_range: float = field(default=1.6, init=False, repr=False)
     taper: tuple = field(default=(2.0, 3.5), init=False, repr=False)
 
+    def _shifts(self):
+        """Periodic images of the box used for the Ansatz (enough to cover the taper)."""
+        if not self.periodic:
+            return np.zeros(1, complex)
+        Lx, Ly = self._L
+        mx = int(np.ceil(self.taper[1] * self.pitch / Lx))
+        my = int(np.ceil(self.taper[1] * self.pitch / Ly))
+        return np.array([a * Lx + 1j * b * Ly for a in range(-mx, mx + 1) for b in range(-my, my + 1)])
+
     def _sources(self, images=True):
+        """Winding sources of the Ansatz grouped into clusters (one per pillar
+        and, if periodic, per periodic image).  Returns z, k, owner (cluster
+        index), and the cluster centres (pillars, tiled if periodic)."""
         zp = self._pos @ np.array([1, 1j])
         zd, own = self.defect_positions()
         zd = zd @ np.array([1, 1j])
+        if len(zd):  # defect next to its own pillar (not wrapped across the box)
+            zd = zp[own] + self._mi(zd - zp[own])
         z, k, owner = [zp, zd], [np.ones(len(zp)), -np.ones(len(zd))], [np.arange(len(zp)), own]
         if images and len(zd):
             R = self.radius
@@ -529,31 +582,56 @@ class PillarCell:
             z += [zp[j] + R**2 / np.conj(dz[j, d]), zp[j]]
             k += [-np.ones(len(j)), np.ones(len(j))]
             owner += [own[d], own[d]]
-        return np.concatenate(z), np.concatenate(k), np.concatenate(owner), zp
+        z, k, owner = np.concatenate(z), np.concatenate(k), np.concatenate(owner)
+        S = self._shifts()
+        if len(S) > 1:  # periodic: explicit periodic images instead of minimum image
+            n = self.n_pillars
+            z = np.concatenate([z + s for s in S])
+            k = np.tile(k, len(S))
+            owner = np.concatenate([owner + t * n for t in range(len(S))])
+            zp = np.concatenate([zp + s for s in S])
+        return z, k, owner, zp
 
     def _phase(self, Z, phi0, images=True, mu=None):
-        zs, ks, owner, zp = self._sources(images)
+        """Phase of Eq. (1) at points Z (complex array).
+
+        Neutral clusters (pillar + one defect + images) are summed exactly
+        within taper[0] pitches of their pillar and smoothly tapered to zero
+        between taper[0] and taper[1]: their phase decays only as 1/r, and an
+        untapered finite-lattice sum adds an artificial uniform phase gradient.
+        Charged clusters (vacancies, double occupancy) are summed over all
+        sources.  In a periodic box the clusters of the periodic images are
+        included explicitly, so the field is periodic and defect-free apart
+        from the prescribed defects.
+        """
+        zs, ks, owner, zc = self._sources(images)
         r1, r2 = self.taper[0] * self.pitch, self.taper[1] * self.pitch
-        if self.periodic:
-            r2 = min(r2, 0.45 * self._L.min())
-            r1 = min(r1, 0.6 * r2)
         phi = np.full(Z.shape, phi0, dtype=float)
-        for i in range(len(zp)):
+        zmin = complex(np.min(Z.real), np.min(Z.imag))
+        zmax = complex(np.max(Z.real), np.max(Z.imag))
+        for i in range(len(zc)):
             sel = owner == i
-            f = (ks[sel] * np.angle(self._mi(Z[..., None] - zs[sel]))).sum(-1)
-            if abs(ks[sel].sum()) > 0.5:
+            neutral = abs(ks[sel].sum()) < 0.5
+            if neutral:  # skip clusters whose taper does not reach the points
+                dx = max(zmin.real - zc[i].real, 0, zc[i].real - zmax.real)
+                dy = max(zmin.imag - zc[i].imag, 0, zc[i].imag - zmax.imag)
+                if np.hypot(dx, dy) > r2:
+                    continue
+            f = (ks[sel] * np.angle(Z[..., None] - zs[sel])).sum(-1)
+            if not neutral:
                 phi += f
             else:
-                r = np.abs(self._mi(Z - zp[i]))
+                r = np.abs(Z - zc[i])
                 g = 0.5 - 0.5 * np.cos(np.pi * np.clip((r2 - r) / (r2 - r1), 0, 1))
                 phi += np.where(r < r1, f, g * wrap(f))
         if mu is not None:
-            for j, z in enumerate(zp):
-                r = np.maximum(np.abs(self._mi(Z - z)), 1e-9)
-                phi += mu[j] * np.log(r / self.radius)
+            mu_t = np.tile(mu, len(zc) // len(mu))
+            for j, z in enumerate(zc):
+                if mu_t[j] != 0:
+                    phi += mu_t[j] * np.log(np.maximum(np.abs(Z - z), 1e-9) / self.radius)
         return phi
 
-    def spiral_charges(self, phi0, images=True, n_circle=48, regularization=0.05):
+    def spiral_charges(self, phi0, images=True, n_circle=48, regularization=None):
         """Spiral charges mu of the pillars: signed wall anchoring imposed on
         average around each pillar, sum(mu) = 0, weak regularisation."""
         zp = self._pos @ np.array([1, 1j])
@@ -563,8 +641,13 @@ class PillarCell:
         ph = self._phase(Z, phi0, images) - np.angle(Z - zp[:, None])
         psi = self._wall_offset + np.where(self.signature > 0, 0.0, np.pi)
         rhs = wrap(psi - np.angle(np.mean(np.exp(1j * ph), axis=1)))
-        A = np.log(np.abs(self._mi(Z[:, :, None] - zp[None, None, :])) / R).mean(1)
-        np.fill_diagonal(A, 0.0)
+        A = np.zeros((n, n))
+        for s in self._shifts():
+            L = np.log(np.abs(Z[:, :, None] - (zp[None, None, :] + s)) / R).mean(1)
+            if s == 0:
+                np.fill_diagonal(L, 0.0)
+            A += L
+        regularization = _cfg("spiral_regularization", regularization)
         M = np.vstack([A, 10.0 * np.ones((1, n)), np.sqrt(regularization) * np.eye(n)])
         mu, *_ = np.linalg.lstsq(M, np.concatenate([rhs, [0.0], np.zeros(n)]), rcond=None)
         return mu
@@ -588,18 +671,42 @@ class PillarCell:
         return self._phase(Z, phi0, images, mu), mu
 
     # ------------------------------------------------- 2D LdG relaxation
-    def relax_q(self, phi_init=None, pin_defects: Optional[float] = 1.5,
-                maxiter: int = 4000, verbose: bool = False):
-        """Relax the 2D Q tensor (u, v), s^2 = u^2 + v^2.
+    def relax_q(self, phi_init=None, mode: Optional[str] = None, pin_defects: Optional[float] = None,
+                maxiter: Optional[int] = None, verbose: Optional[bool] = None):
+        """Relax the in-plane director; result stored as the 2D Q tensor (u, v).
 
-        pin_defects: radius (in xi) around each prescribed -1 defect held at
-        the Ansatz values (keeps the dipole state); None = free relaxation.
+        mode = "fixed" (default, conf relax_mode): relaxation at fixed defect
+            positions.  The director is written as the Ansatz plus a smooth,
+            single-valued correction psi, so no defect can be created, moved or
+            split: the prescribed dipole state (defect positions, signatures,
+            vacancies) is kept exactly, while the field relaxes elsewhere
+            (one-constant Frank energy, strong anchoring on the pillar walls,
+            aligning field of uniformly planar surfaces).  This is the
+            "relaxation from the idealised positions" of Kara et al. (2025),
+            without moving the defects.
+        mode = "ldg": free 2D Landau-de Gennes relaxation of Q
+            (F = s^4 - 2 s0^2 s^2 - H.Q + 1/2 xi^2 |grad Q|^2).  Defects can move,
+            split and nucleate; in 2D a -1 next to a pillar splits into two -1/2.
+            pin_defects > 0 holds a disk (radius in xi) at each prescribed core,
+            but the field around it can still emit +-1/2 pairs.
+        Passing pin_defects=0 or False selects "ldg" (backwards compatible).
+        maxiter, verbose: None = conf.
         """
         if not self.has_inplane:
             raise RuntimeError("no planar surface: the director is vertical, nothing to relax")
-        mask = self._mask
+        if pin_defects is not None and not pin_defects and mode is None:
+            mode = "ldg"
+        mode = _cfg("relax_mode", mode)
+        maxiter = _cfg("maxiter", maxiter)
+        verbose = _cfg("verbose", verbose)
         if phi_init is None:
             phi_init, _ = self.ansatz_director()
+        if mode == "fixed":
+            return self._relax_fixed(phi_init, verbose)
+        if mode != "ldg":
+            raise ValueError("mode must be 'fixed' or 'ldg'")
+        pin_defects = _cfg("pin_defects", pin_defects)
+        mask = self._mask
         U = self.s0 * np.cos(2 * phi_init)
         V = self.s0 * np.sin(2 * phi_init)
         fixed = mask.copy()
@@ -658,6 +765,91 @@ class PillarCell:
         self.free_energy = res.fun * self._hx * self._hy
         return self.Q
 
+    def _edges(self):
+        """Grid edges (I, J, weight) of the finite-difference Laplacian."""
+        ny, nx = self.shape
+        idx = np.arange(ny * nx).reshape(ny, nx)
+        cx, cy = (self.xi / self._hx) ** 2, (self.xi / self._hy) ** 2
+        if self.periodic:
+            I = np.concatenate([idx.ravel(), idx.ravel()])
+            J = np.concatenate([np.roll(idx, -1, 1).ravel(), np.roll(idx, -1, 0).ravel()])
+            W = np.concatenate([np.full(idx.size, cx), np.full(idx.size, cy)])
+        else:
+            I = np.concatenate([idx[:, :-1].ravel(), idx[:-1, :].ravel()])
+            J = np.concatenate([idx[:, 1:].ravel(), idx[1:, :].ravel()])
+            W = np.concatenate([np.full(idx[:, :-1].size, cx), np.full(idx[:-1, :].size, cy)])
+        return I, J, W
+
+    def _relax_fixed(self, phi_a, verbose=False, newton_steps=40, tol=1e-9):
+        """Fixed-topology relaxation: phi = phi_a + psi, psi single valued.
+
+        E(psi) = 2 s0^2 sum_edges w (psi_j - psi_i + g_ij)^2 - |H| s0 sum cos 2(phi - alpha)
+        with g_ij the wrapped Ansatz differences (the director gradient energy
+        of the LdG model at fixed s = s0), psi fixed on the pillars so that the
+        director satisfies the wall anchoring.  Solved with sparse Newton steps
+        (a single linear solve without aligning field).
+        """
+        import scipy.sparse as sp
+        from scipy.sparse.linalg import spsolve
+        mask = self._mask
+        ny, nx = mask.shape
+        N = ny * nx
+        pa = phi_a.ravel()
+        I, J, W = self._edges()
+        g = wrap(pa[J] - pa[I])
+        E_ = len(I)
+        D = sp.csr_matrix((np.concatenate([np.ones(E_), -np.ones(E_)]),
+                           (np.concatenate([np.arange(E_)] * 2), np.concatenate([J, I]))), shape=(E_, N))
+        Wd = sp.diags(W)
+        Lap = (D.T @ Wd @ D).tocsr()
+        c2 = 4 * self.s0**2
+        wall = (self._wall_angle + self._wall_offset).ravel()
+        fixed = mask.ravel()
+        free = ~fixed
+        psi = np.zeros(N)
+        psi[fixed] = (wall[fixed] - pa[fixed] + np.pi / 2) % np.pi - np.pi / 2  # nematic: mod pi
+        H = self.aligning_field()
+        hmag = float(np.hypot(*H))
+        alpha = 0.5 * np.arctan2(H[1], H[0]) if hmag > 0 else 0.0
+        lc = free.copy()
+        Lff = Lap[free][:, free].tocsc()
+        for it in range(newton_steps if hmag > 0 else 1):
+            grad = c2 * (Lap @ psi + D.T @ (W * g))
+            th = 2 * (pa + psi - alpha)
+            grad = grad + 2 * hmag * self.s0 * np.sin(th) * lc
+            if hmag > 0:
+                hdiag = np.clip(4 * hmag * self.s0 * np.cos(th[free]), 0, None)
+                A = (c2 * Lff + sp.diags(hdiag)).tocsc()
+            else:
+                A = c2 * Lff
+            step = spsolve(A, -grad[free])
+            psi[free] += step
+            if np.max(np.abs(step)) < tol:
+                break
+        phi = (pa + psi).reshape(ny, nx)
+        # order parameter: s0, reduced inside defect cores (radius xi)
+        s = np.full((ny, nx), self.s0)
+        if np.any(self.occupancy):
+            X, Y = np.meshgrid(self._x, self._y)
+            Z = X + 1j * Y
+            for xd, yd in self.defect_positions()[0]:
+                r = np.abs(self._mi(Z - (xd + 1j * yd)))
+                s = np.minimum(s, self.s0 * np.clip(r / self.xi, 0, 1))
+        wa = self._wall_angle + self._wall_offset
+        phi = np.where(mask, wa, phi)
+        s = np.where(mask, self.s0, s)
+        U, V = s * np.cos(2 * phi), s * np.sin(2 * phi)
+        # energy in the units of the LdG model (bulk at s0 + gradient + aligning)
+        dphi = psi[J] - psi[I] + g
+        nlc = np.count_nonzero(free)
+        E = (0.5 * c2 * np.sum(W * dphi**2) - self.s0**4 * nlc
+             - hmag * self.s0 * np.sum(np.cos(2 * (pa + psi - alpha))[free]))
+        if verbose:
+            print(f"fixed-topology relaxation: {it + 1} Newton step(s), E = {E:.3f}")
+        self.Q = (U, V)
+        self.free_energy = E * self._hx * self._hy
+        return self.Q
+
     def director_angle(self):
         """In-plane director angle (mod pi) and scalar order s from Q."""
         if self.Q is None:
@@ -666,8 +858,13 @@ class PillarCell:
         return 0.5 * np.arctan2(V, U), np.hypot(U, V)
 
     # ------------------------------------------------- defects & dipoles
-    def find_defects(self):
-        """(K, 3) array x, y, charge of the topological defects of Q."""
+    def find_defects(self, merge: Optional[float] = 1.0):
+        """(K, 3) array x, y, charge of the topological defects of Q.
+
+        Cores closer than `merge` * xi are merged into one defect (a -1 core
+        sampled on the grid can show up as two adjacent -1/2 plaquettes);
+        merge=None or 0 returns the raw plaquette clusters.
+        """
         U, V = self.Q
         chi = np.arctan2(V, U)
         if self.periodic:
@@ -692,38 +889,65 @@ class PillarCell:
             iy, ix = np.nonzero(lab == k)
             q = w[iy, ix].sum() / 2
             if q != 0:
-                out.append((xc[ix].mean(), yc[iy].mean(), q))
-        return np.array(out).reshape(-1, 3)
+                out.append([xc[ix].mean(), yc[iy].mean(), q])
+        out = np.array(out).reshape(-1, 3)
+        if merge and len(out) > 1:
+            z = out[:, 0] + 1j * out[:, 1]
+            dist = np.abs(self._mi(z[:, None] - z[None, :]))
+            lab2 = np.arange(len(out))
+            for i in range(len(out)):  # union of cores closer than merge*xi
+                for j in np.nonzero(dist[i] < merge * self.xi)[0]:
+                    a, b = lab2[i], lab2[j]
+                    if a != b:
+                        lab2[lab2 == b] = a
+            merged = []
+            for g in np.unique(lab2):
+                sel = lab2 == g
+                wq = np.abs(out[sel, 2])
+                zz = z[sel][0] + np.sum(wq * self._mi(z[sel] - z[sel][0])) / wq.sum()
+                merged.append([zz.real, zz.imag, out[sel, 2].sum()])
+            out = np.array([m for m in merged if m[2] != 0]).reshape(-1, 3)
+        return out
 
     def measure_dipoles(self, max_distance=None, update=True):
-        """Assign defects to pillars: (theta, occupancy) from the relaxed field."""
+        """Read the dipole state back from the relaxed field.
+
+        Defects are assigned to their nearest pillar; occupancy = -(net charge)
+        around the pillar; theta = angular position of the strongest negative
+        defect next to it (nearest one on ties).  A -1 that split into two
+        -1/2 (free "ldg" relaxation) therefore shows up as a -1/2 position,
+        not as a misleading average.  Returns (theta, occupancy).
+        """
         if max_distance is None:
             max_distance = 0.5 * self.pitch + 0.25 * self.spacing
         zp = self._pos @ np.array([1, 1j])
         defs = self.find_defects()
         net = np.zeros(self.n_pillars)
-        qn = np.zeros(self.n_pillars)
-        cen = np.zeros(self.n_pillars, complex)
+        best = [None] * self.n_pillars
         for xd, yd, q in defs:
             dz = self._mi((xd + 1j * yd) - zp)
-            i = np.argmin(np.abs(dz))
-            if abs(dz[i]) <= max_distance:
-                net[i] += q
-                if q < 0:
-                    qn[i] += -q
-                    cen[i] += -q * dz[i]
+            i = int(np.argmin(np.abs(dz)))
+            if abs(dz[i]) > max_distance:
+                continue
+            net[i] += q
+            if q < 0:
+                key = (q, abs(dz[i]))  # most negative first, then nearest
+                if best[i] is None or key < best[i][0]:
+                    best[i] = (key, dz[i])
         occ = np.clip(np.rint(-net), 0, None).astype(int)
         theta = np.full(self.n_pillars, np.nan)
-        has = (qn > 0) & (occ > 0)
-        rel = cen[has] / qn[has]
-        theta[has] = np.arctan2(rel.real, rel.imag)
+        for i, b in enumerate(best):
+            if b is not None and occ[i] > 0:
+                theta[i] = np.arctan2(b[1].real, b[1].imag)
         if update:
-            self.theta[has] = theta[has]
+            ok = ~np.isnan(theta)
+            self.theta[ok] = theta[ok]
             self.occupancy = np.minimum(occ, 2)
         return theta, occ
 
     # ------------------------------------------------- XY dipole model
-    def xy_energy_and_torque(self, theta, A=0.5, J=1.0, h=0.0, theta_flow=None, pairs=None):
+    def xy_energy_and_torque(self, theta, A=None, J=None, h=0.0, theta_flow=None, pairs=None):
+        A, J = _cfg("A", A), _cfg("J", J)
         if pairs is None:
             pairs = self.neighbor_pairs()
         i, j = pairs.T
@@ -737,10 +961,12 @@ class PillarCell:
             g += h * np.sin(theta - theta_flow)
         return E, -g
 
-    def xy_relax(self, A=0.5, J=1.0, h=0.0, flow=None, dt=0.02, max_steps=20000, tol=1e-6,
+    def xy_relax(self, A=None, J=None, h=0.0, flow=None, dt=None, max_steps=None, tol=None,
                  noise=0.0, periodic=None, rng=None):
         """Overdamped XY dynamics.  flow: clock hour, per-pillar angles or
         callable(positions); dipoles prefer to point along the flow."""
+        A, J, dt = _cfg("A", A), _cfg("J", J), _cfg("dt", dt)
+        max_steps, tol = _cfg("max_steps", max_steps), _cfg("tol", tol)
         rng = np.random.default_rng(rng)
         if periodic is None:
             periodic = self.lattice != "custom"
@@ -769,20 +995,22 @@ class PillarCell:
         if jitter:
             self.theta = self.theta + np.random.default_rng(rng).normal(0, jitter, self.n_pillars)
 
-    def erase(self, A=0.5, rng=None, **kw):
+    def erase(self, A=None, rng=None, **kw):
         """Heat to isotropic and cool (N-I-N): random dipoles + quench."""
         self.set_random(rng)
         self.signature[:] = 1
         self.occupancy[:] = 1
         return self.xy_relax(A=A, **kw)
 
-    def slide_droplet(self, towards_clock, h=None, A=0.5, jitter=0.05, front=True,
-                      droplet_radius=None, front_step=None, steps_per_front=200, **kw):
+    def slide_droplet(self, towards_clock, h=None, A=None, jitter=None, front=True,
+                      droplet_radius=None, front_step=None, steps_per_front=None, **kw):
         """A droplet (radius droplet_radius, default lattice size) slides towards
         `towards_clock`; sideways rotation needs h > ~m A, reversal h > m^2 A
-        (default h = 1.5 m^2 A).  Then the flow stops and the lattice relaxes."""
+        (default h = flow_factor m^2 A, flow_factor = 1.5 in material.ini).  Then the flow stops and the lattice relaxes."""
+        A, jitter = _cfg("A", A), _cfg("jitter", jitter)
+        steps_per_front = _cfg("steps_per_front", steps_per_front)
         if h is None:
-            h = 1.5 * self.m_fold**2 * A
+            h = _cfg("flow_factor") * self.m_fold**2 * A
         kw.setdefault("periodic", False)
         self._kick(jitter, kw.get("rng"))
         if front:
@@ -790,7 +1018,7 @@ class PillarCell:
             c0 = p.mean(0)
             L = np.ptp(p, axis=0).max() + self.pitch
             R = L if droplet_radius is None else droplet_radius
-            step = 0.5 * self.pitch if front_step is None else front_step
+            step = _cfg("front_step_fraction") * self.pitch if front_step is None else front_step
             u = _unit(clock_to_angle(towards_clock))
             kw_f = {**kw, "max_steps": steps_per_front}
             for t in np.arange(0.0, 2 * R + L + step, step):
@@ -801,10 +1029,11 @@ class PillarCell:
             self.xy_relax(A=A, h=h, flow=towards_clock, **kw)
         return self.xy_relax(A=A, h=0.0, **kw)
 
-    def radial_flow(self, center=None, outward=True, h=None, A=0.5, jitter=0.05, **kw):
+    def radial_flow(self, center=None, outward=True, h=None, A=None, jitter=None, **kw):
         """Droplet impact (outward) or suction (inward) around `center` (um)."""
+        A, jitter = _cfg("A", A), _cfg("jitter", jitter)
         if h is None:
-            h = 1.5 * self.m_fold**2 * A
+            h = _cfg("flow_factor") * self.m_fold**2 * A
         kw.setdefault("periodic", False)
         self._kick(jitter, kw.get("rng"))
         c = self._pos.mean(0) if center is None else np.asarray(center)
@@ -901,13 +1130,14 @@ class PillarCell:
         V = ndimage.map_coordinates(self.Q[1], [ci, cj], order=1, mode=mode)
         return x, y, mask, 0.5 * np.arctan2(V, U), np.clip(np.hypot(U, V) / self.s0, 0, 1)
 
-    def director_3d(self, nz: int = 20, pixelsize: Optional[float] = None, region=None):
+    def director_3d(self, nz: Optional[int] = None, pixelsize: Optional[float] = None, region=None):
         """Director on a (NZ, NY, NX) grid, layer 0 at the wafer.
 
         pixelsize (nm) / region (um) resample the lateral grid, see sample().
         Returns (n (NZ, NY, NX, 3) unit vectors, S (NY, NX), lc mask (NZ, NY, NX),
         pillar mask (NZ, NY, NX)).
         """
+        nz = _cfg("nz", nz)
         d, hp = self.cell_thickness, min(self.pillar_height, self.cell_thickness)
         zc = (np.arange(nz) + 0.5) / nz * d
         _, _, mask, phi, S = self.sample(pixelsize, region)
@@ -928,7 +1158,7 @@ class PillarCell:
         n[pillar3] = 0.0
         return n, S, lc3, pillar3
 
-    def to_dtmm_director(self, nz: int = 20, light_from: str = "top",
+    def to_dtmm_director(self, nz: Optional[int] = None, light_from: Optional[str] = None,
                          pixelsize: Optional[float] = None, region=None):
         """Director for dtmm.data.director2data (length = S^2 -> order S, dtmm
         convention) in the propagation frame, plus LC mask and keyword args.
@@ -939,6 +1169,7 @@ class PillarCell:
         the layer thickness in pixels).  Top medium and wafer must be added as
         extra blocks - to_optical_data() does all of this directly.
         """
+        nz, light_from = _cfg("nz", nz), _cfg("light_from", light_from)
         n, S, lc3, _ = self.director_3d(nz, pixelsize, region)
         n = n * (S**2)[None, :, :, None]
         n, lc3 = self._to_frame(n, lc3, light_from)
@@ -966,12 +1197,14 @@ class PillarCell:
         return n, mask[::-1, ::-1].copy()
 
     # ------------------------------------------------- optical data export
-    def to_optical_data(self, wavelength: float = 550.0, nz: int = 20, pixelsize: Optional[float] = None,
-                        region=None, light_from: str = "top", top_layer: float = 0.0,
-                        substrate_layer: Optional[float] = None, order: bool = True,
+    def to_optical_data(self, wavelength: Optional[float] = None, nz: Optional[int] = None,
+                        pixelsize: Optional[float] = None, region=None,
+                        light_from: Optional[str] = None, top_layer: Optional[float] = None,
+                        substrate_layer: Optional[float] = None, order: Optional[bool] = None,
                         complex_dtype: Optional[bool] = None) -> OpticalExport:
         """dtmm / dtmm2 optical data at one wavelength.
 
+        All arguments left as None take their defaults from conf (material.ini).
         wavelength : nm
         nz : LC sub-layers
         pixelsize : nm, lateral pixel size of the exported arrays; the in-plane
@@ -989,7 +1222,9 @@ class PillarCell:
         Returns OpticalExport with .optical_data (list of (d, epsv, epsa) blocks,
         thickness in pixels), .nin, .nout, .pixelsize, .shape, .frame.
         """
-        lam = float(wavelength)
+        lam = float(_cfg("wavelength", wavelength))
+        nz, light_from = _cfg("nz", nz), _cfg("light_from", light_from)
+        top_layer, order = _cfg("top_layer", top_layer), _cfg("use_order", order)
         px = self._hx * 1e3 if pixelsize is None else float(pixelsize)
         nmax = float(np.max(np.real([self.lc.n_e(lam), self.top_material.n(lam)])))
         if px > lam / nmax:
@@ -1041,7 +1276,9 @@ class PillarCell:
             k = float(np.imag(self.substrate_material.n(lam)))
             # ~6 absorption lengths (opaque, but no exponential overflow in
             # transfer matrices), at most 5 um; transparent wafer -> nout
-            substrate_layer = min(5.0, 6 * lam * 1e-3 / (4 * np.pi * k)) if k > 0 else 0.0
+            substrate_layer = (min(_cfg("substrate_max_thickness"),
+                                   _cfg("substrate_absorption_lengths") * lam * 1e-3 / (4 * np.pi * k))
+                               if k > 0 else 0.0)
         blocks, names = [], []
         first, last = ((self.top_material, top_layer, "top"), (self.substrate_material, substrate_layer, "substrate"))
         if light_from == "bottom":
@@ -1064,7 +1301,8 @@ class PillarCell:
         aspect = self._hy / self._hx if (pixelsize is None and region is None) else 1.0
         return OpticalExport(blocks, px, nin, nout, shape, lam, names, frame, pixel_aspect=aspect)
 
-    def column_block(self, ix: int, iy: int, wavelength: float = 550.0, nz: int = 20, **kw):
+    def column_block(self, ix: int, iy: int, wavelength: Optional[float] = None,
+                     nz: Optional[int] = None, **kw):
         """1D optical data (thickness_px (n,), epsv (n, 3), epsa (n, 3)) of the
         pixel column (ix, iy) in sample coordinates, all blocks concatenated,
         for dtmm2.tmm (kd = 2 pi / wavelength * thickness * pixelsize)."""
@@ -1078,7 +1316,8 @@ class PillarCell:
                              for b in out.optical_data])
         return (d, ev, ea), out
 
-    def column_response(self, ix: int, iy: int, wavelength: float = 550.0, nz: int = 40,
+    def column_response(self, ix: int, iy: int, wavelength: Optional[float] = None,
+                        nz: Optional[int] = None,
                         polarizer: float = 0.0, analyzer: Optional[float] = 90.0, **kw):
         """Exact Berreman 4x4 response of one pixel column (no diffraction).
 
@@ -1089,10 +1328,12 @@ class PillarCell:
         intensities (analyzer=None: total) and r, t the Jones matrices in the
         propagation frame (x, y' = -y for light from the top).
         """
+        wavelength, nz = _cfg("wavelength", wavelength), _cfg("column_nz", nz)
         kw.setdefault("substrate_layer", 0.0)
+        kw.setdefault("light_from", _cfg("light_from"))
         (d, ev, ea), out = self.column_block(ix, iy, wavelength, nz, **kw)
         eps = epsa_to_tensor(ev, ea)
-        n_far = (self.substrate_material if kw.get("light_from", "top") == "top"
+        n_far = (self.substrate_material if kw["light_from"] == "top"
                  else self.top_material).n(wavelength)
         if kw["substrate_layer"] > 0:
             n_far = out.nout
@@ -1111,8 +1352,8 @@ class PillarCell:
         return dict(R=float(R), T=float(T), r=r, t=t)
 
     # ------------------------------------------------- quick POM image
-    def pom_image(self, wavelengths=(610.0, 550.0, 465.0), mode: str = "auto",
-                  polarizer: float = 0.0, analyzer: float = 90.0, nz: int = 30):
+    def pom_image(self, wavelengths=None, mode: Optional[str] = None,
+                  polarizer: float = 0.0, analyzer: float = 90.0, nz: Optional[int] = None):
         """Fast crossed/parallel-polariser image (NY, NX, n_lambda), top view.
         mode: "reflection", "transmission" or "auto" (reflection if the wafer absorbs).
 
@@ -1121,6 +1362,8 @@ class PillarCell:
         the wafer (LC column) or at the pillar top; transmission = J.
         Use dtmm with to_optical_data() for quantitative images.
         """
+        wavelengths = _cfg("pom_wavelengths", wavelengths)
+        mode, nz = _cfg("pom_mode", mode), _cfg("pom_nz", nz)
         if mode == "auto":  # reflection on absorbing/metal wafers, else transmission
             mode = "reflection" if self.substrate_material.is_absorbing(np.atleast_1d(wavelengths)[0]) \
                 else "transmission"

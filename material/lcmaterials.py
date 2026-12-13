@@ -16,6 +16,8 @@ Loading
 get_material(x)   x = preset name ("silicon", "water", "bk7", ...), a file path
                   (.json or .csv/.txt), a number (constant index), a dict, or
                   an existing material.
+                  A bare name that is not a preset is looked up as a file
+                  in the folders of conf material_dirs (material.ini).
 get_lc(x)         same for liquid crystals ("5CB", "E7", path, dict, or any
                   object with no(lambda) and ne(lambda) methods, e.g.
                   twisted_nematic.LCMaterial).
@@ -60,6 +62,11 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+try:  # inside the package
+    from . import conf
+except ImportError:  # run as a script next to the files
+    import conf
+
 
 # ---------------------------------------------------------------------------
 # Dispersion
@@ -86,7 +93,7 @@ class Dispersion:
                             else np.asarray(k, float)[order])
         self.func = func
 
-    # ---- evaluation ------------------------------------------------------------
+    # evaluation ------------------------------------------------------------
     def __call__(self, wavelength_nm):
         lam = np.asarray(wavelength_nm, dtype=float)
         if self.model == "constant":
@@ -114,7 +121,7 @@ class Dispersion:
     def is_absorbing(self, wavelength_nm=550.0) -> bool:
         return bool(np.any(np.imag(self(wavelength_nm)) > 0))
 
-    # ---- (de)serialisation -----------------------------------------------------
+    # (de)serialisation -----------------------------------------------------
     def to_dict(self) -> dict:
         if self.model == "constant":
             v = self.value
@@ -222,7 +229,7 @@ class IsotropicMaterial:
         e = self.eps(wavelength_nm)
         return np.array([e, e, e])
 
-    # ---- io --------------------------------------------------------------------
+    # io --------------------------------------------------------------------
     def to_dict(self) -> dict:
         return {"type": "isotropic", "name": self.name, "n": self.index.to_dict(),
                 "note": self.note}
@@ -272,6 +279,7 @@ class LCMaterial:
 
     def __post_init__(self):
         # stored as callable Dispersion objects: lc.no(550) works as in
+        # twisted_nematic.LCMaterial
         self.no = as_dispersion(self.no)
         self.ne = as_dispersion(self.ne)
 
@@ -295,7 +303,7 @@ class LCMaterial:
         ee = self.n_e(wavelength_nm) ** 2
         return uniaxial_eigenvalues(np.asarray(order), eo, ee)
 
-    # ---- io --------------------------------------------------------------------
+    # io --------------------------------------------------------------------
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k not in ("no", "ne")}
         d.update(type="uniaxial", no=self.no.to_dict(), ne=self.ne.to_dict())
@@ -392,8 +400,26 @@ _LC = {
 }
 
 
+MATERIAL_EXTENSIONS = (".json", ".csv", ".txt", ".dat")
+
+
+def find_material_file(name: str) -> Optional[str]:
+    """Look for `name` (with or without extension) in conf material_dirs."""
+    for folder in conf.material_search_paths():
+        for ext in ("",) + MATERIAL_EXTENSIONS:
+            p = os.path.join(folder, name + ext)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 def list_presets():
-    return {"isotropic": sorted(_ISO), "liquid_crystal": sorted(_LC)}
+    """Built-in presets and the files found in conf material_dirs."""
+    files = []
+    for folder in conf.material_search_paths():
+        if os.path.isdir(folder):
+            files += sorted(f for f in os.listdir(folder) if f.endswith(MATERIAL_EXTENSIONS))
+    return {"isotropic": sorted(_ISO), "liquid_crystal": sorted(_LC), "files": files}
 
 
 def get_material(x) -> IsotropicMaterial:
@@ -406,9 +432,11 @@ def get_material(x) -> IsotropicMaterial:
         key = _ISO_ALIASES.get(x.lower(), x.lower())
         if key in _ISO:
             return IsotropicMaterial(name=key, **_ISO[key])
-        if os.path.exists(x):
-            return IsotropicMaterial.from_file(x)
-        raise ValueError(f"unknown material {x!r}; presets: {sorted(_ISO)}")
+        path = x if os.path.exists(x) else find_material_file(x)
+        if path:
+            return IsotropicMaterial.from_file(path)
+        raise ValueError(f"unknown material {x!r}; presets: {sorted(_ISO)}, "
+                         f"searched {conf.material_search_paths()}")
     if hasattr(x, "n") and callable(getattr(x, "n")):
         return IsotropicMaterial(name=getattr(x, "name", "material"), index=x.n)
     return IsotropicMaterial(name=f"n={x}", index=as_dispersion(x))
@@ -423,9 +451,11 @@ def get_lc(x) -> LCMaterial:
     if isinstance(x, str):
         if x.lower() in _LC:
             return LCMaterial(**_LC[x.lower()])
-        if os.path.exists(x):
-            return LCMaterial.from_file(x)
-        raise ValueError(f"unknown LC {x!r}; presets: {sorted(_LC)}")
+        path = x if os.path.exists(x) else find_material_file(x)
+        if path:
+            return LCMaterial.from_file(path)
+        raise ValueError(f"unknown LC {x!r}; presets: {sorted(_LC)}, "
+                         f"searched {conf.material_search_paths()}")
     if hasattr(x, "no") and hasattr(x, "ne"):
         return LCMaterial.from_object(x)
     raise TypeError(f"cannot interpret {x!r} as a liquid crystal")

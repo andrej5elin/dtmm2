@@ -79,25 +79,62 @@ out = cell.to_optical_data(wavelength=550, nz=20, pixelsize=250,
                            region=(p[0] - 35, p[0] + 35, p[1] - 35, p[1] + 35))
 print("\nexport for dtmm:", out.shape, "pixels of", out.pixelsize, "nm;", out.layers)
 
+def iso_field_matrix(tmm, n):
+    """Field matrix of an isotropic medium (normal incidence), whichever way
+    the installed dtmm2 version provides it."""
+    if hasattr(tmm, "f_iso"):
+        return tmm.f_iso(n=n)
+    epsv = np.array([n * n] * 3, dtype=complex)
+    epsa = np.zeros(3)
+    if hasattr(tmm, "fmat"):
+        return tmm.fmat(0.0, 0.0, epsv, epsa)
+    if hasattr(tmm, "alphaf"):
+        return tmm.alphaf(0.0, 0.0, epsv, epsa)[1]
+    raise AttributeError("dtmm2.tmm has none of f_iso / fmat / alphaf")
+
+
 try:  # dtmm2: 1D transfer matrices of one pixel column
+    import dtmm2
     import dtmm2.tmm as tmm
+    print("\nusing dtmm2 from", dtmm2.__file__)
     (d, epsv, epsa), o = cell.column_block(10, 10, 550, nz=20)
-    kd = 2 * np.pi / 550 * d * o.pixelsize
-    fin = tmm.f_iso(n=o.nin)
-    fvin = tmm.E2fvec(np.array([1, 0], complex), fin, mode=+1)
-    f0 = fvin.copy()
-    fvout = tmm.transfer(fvin, kd, epsv, epsa, nin=o.nin, nout=o.nout, method="4x4")
-    print("\ndtmm2 column reflectance:", float(-tmm.poynting(fvin - f0) / tmm.poynting(f0)))
+    try:
+        kd = 2 * np.pi / 550 * d * o.pixelsize
+        fin = iso_field_matrix(tmm, o.nin)
+        fvin = tmm.E2fvec(np.array([1, 0], complex), fin, mode=+1)
+        f0 = fvin.copy()
+        tmm.transfer(fvin, kd, epsv, epsa, nin=o.nin, nout=o.nout, method="4x4")
+        print("dtmm2 column reflectance:", float(-tmm.poynting(fvin - f0) / tmm.poynting(f0)))
+    except (AttributeError, TypeError) as e:
+        # a dtmm2 version with a different tmm API: report it and use the
+        # built-in Berreman solver on the same data instead
+        print(f"this dtmm2 version has a different tmm API ({e}); built-in solver instead:")
+        from pillar_cell import berreman_rt, epsa_to_tensor
+        _, r, _ = berreman_rt(epsa_to_tensor(epsv, epsa), d * o.pixelsize, 550, o.nin, o.nout)
+        print("built-in column reflectance:", float(np.sum(abs(r @ np.array([1, 0])) ** 2)))
 except ImportError:
     print("\n(dtmm2 not found)")
 
 try:  # dtmm: full 3D diffractive simulation (reflection microscope)
     import dtmm
-    field_in, wavelengths, pixelsize = dtmm.field.illumination_data(
-        out.shape, [550], pixelsize=out.pixelsize, beta=0, phi=0, n=out.nin)
-    field_out = dtmm.transfer_field(field_in, out.optical_data, nin=out.nin, nout=out.nout,
-                                    reflection=2, betamax=0.8)
-    print("dtmm transfer_field done")
+    # field data is a tuple (field, wavelengths, pixelsize) - pass it whole
+    field_data_in = dtmm.illumination_data(out.shape, [out.wavelength], pixelsize=out.pixelsize,
+                                           beta=0.0, phi=0.0, n=out.nin)
+    # one merged block works with every dtmm version (PyPI 0.6.x needs it)
+    optical_data = out.merged()
+    # sub-steps ~ layer thickness in pixels (layers here are thicker than a pixel)
+    nstep = np.maximum(1, np.ceil(optical_data[0])).astype(int)
+    # npass > 1: reflected light is written back into field_data_in
+    field_data_out = dtmm.transfer_field(field_data_in, optical_data, beta=0.0, phi=0.0,
+                                         nin=out.nin, nout=out.nout, method="2x2",
+                                         reflection=2, diffraction=1, npass=3, nstep=nstep)
+    # reflection microscope image, crossed polarisers, viewed in the top medium
+    viewer = dtmm.field_viewer(field_data_in, mode="r", n=out.nin, polarizer=0, analyzer=90)
+    img = out.to_image_frame(viewer.calculate_image())  # back to the top-view frame
+    plt.figure(figsize=(5, 5))
+    plt.imshow(np.clip(img / img.max(), 0, 1), origin="lower")
+    plt.title("dtmm reflection, crossed polarisers, 550 nm")
+    plt.savefig("dtmm_reflection.png", dpi=100)
+    print("dtmm reflection image saved to dtmm_reflection.png")
 except ImportError:
-    print("(dtmm not found) - usage: dtmm.transfer_field(field_in, out.optical_data, "
-          "nin=out.nin, nout=out.nout, reflection=2)")
+    print("(dtmm not found)")
